@@ -1,6 +1,7 @@
 # Copyright 2026 DeepBeepMeep. Licensed under Apache-2.0 (see LICENSE).
 """Helpers shared by the SM120 kernels: E2M1 pair conversion, device support and views whose rows a kernel can overwrite."""
 from functools import lru_cache
+from pathlib import Path
 
 import torch
 import triton
@@ -24,15 +25,25 @@ def _unpack_pairs(code, ROWS: tl.constexpr, DIM: tl.constexpr):
     return tl.reshape(tl.join(even, odd), (ROWS, DIM))
 
 
+CUBINS = Path(__file__).with_name("cubins")
+# Arch-specific images per GeForce Blackwell variant: RTX 50 / RTX PRO (12.0), RTX Spark / DGX Spark (12.1).
+_IMAGE_ARCH = {(12, 0): "sm120a", (12, 1): "sm121a"}
+
+
 @lru_cache(None)
 def _capability(index):
     return torch.cuda.get_device_capability(index)
 
 
+def cubin(device, name):
+    """cubins/<name>_<arch>.cubin, the image built for this device's architecture."""
+    return CUBINS / f"{name}_{_IMAGE_ARCH[_capability(torch.cuda._utils._get_device_index(device, optional=True))]}.cubin"
+
+
 def supported(device, dtype):
-    """GeForce Blackwell (SM120) inference: no autograd, no compilation, a Triton with block-scaled dots."""
+    """GeForce Blackwell (SM120 / SM121) inference: no autograd, no compilation, a Triton with block-scaled dots."""
     return (device.type == "cuda" and torch.version.hip is None and dtype in (torch.float16, torch.bfloat16)
-            and _capability(device.index if device.index is not None else torch.cuda.current_device()) == (12, 0)
+            and _capability(device.index if device.index is not None else torch.cuda.current_device()) in _IMAGE_ARCH
             and hasattr(tl, "dot_scaled") and not torch.is_grad_enabled() and not torch.compiler.is_compiling())
 
 

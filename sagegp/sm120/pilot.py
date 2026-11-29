@@ -2,16 +2,17 @@
 """GPU-only calibration of the SM120 dense Sage2 score and value widths."""
 
 from functools import lru_cache
-from pathlib import Path
 
 import torch
 import triton
 import triton.language as tl
 
+from .common import cubin
+
 
 @lru_cache(None)
 def _native(device):
-    image = Path(__file__).with_name("cubins") / "routed" / "selector_sm120a.cubin"
+    image = cubin(device, "routed/selector")
     with torch.cuda.device(device):
         kernels = torch.cuda._utils._cuda_load_module(image.read_bytes(), ["qr128", "regress"])
         kernels["qr128"].set_shared_memory_config(128 * 129 * 4)

@@ -1,14 +1,13 @@
 # Copyright 2026 DeepBeepMeep. Licensed under Apache-2.0 (see LICENSE).
 """Unmasked SM120 attention with 256-dimensional values and data-dependent score width."""
 from functools import lru_cache
-from pathlib import Path
 
 import torch
 import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
-from .common import _pack_pairs, supported
+from .common import _pack_pairs, cubin, supported
 
 
 def eligible(batch, queries, keys, heads, kv_heads, dim, dtype):
@@ -26,7 +25,7 @@ def preferred(device, dtype, batch, queries, keys, heads, kv_heads, dim):
 @lru_cache(None)
 def _kernels(device):
     with torch.cuda.device(device):
-        image = Path(__file__).with_name("cubins") / "wide" / "wide_sm120a.cubin"
+        image = cubin(device, "wide/wide")
         functions = torch.cuda._utils._cuda_load_module(image.read_bytes(), ["dense_compact", "dense_full"])
         compact, full = functions["dense_compact"], functions["dense_full"]
         compact.set_shared_memory_config(49152)

@@ -8,7 +8,6 @@ When the caller owns the query projection, its BF16 rows can hold the packed
 query until the attention CTA replaces those same rows with its BF16 output.
 """
 from functools import lru_cache
-from pathlib import Path
 
 import torch
 import triton
@@ -16,7 +15,7 @@ import triton.language as tl
 from triton.language.extra import libdevice
 
 from .. import split_merge
-from .common import _pack_pairs, recyclable_query
+from .common import _pack_pairs, cubin, recyclable_query
 from .rows import _rows
 from .values import pack_value
 
@@ -31,7 +30,7 @@ def eligible(batch, queries, keys, heads, kv_heads, dim, dtype):
 @lru_cache(None)
 def _kernel(device, strided_query=False):
     with torch.cuda.device(device):
-        image = Path(__file__).with_name("cubins") / ("strided_query_sm120a.cubin" if strided_query else "dense_sm120a.cubin")
+        image = cubin(device, "strided_query" if strided_query else "dense")
         name = "wangp_dense_nvfp4_strided_q" if strided_query else "wangp_dense_nvfp4"
         return torch.cuda._utils._cuda_load_module(image.read_bytes(), [name])[name]
 
@@ -40,7 +39,7 @@ def _kernel(device, strided_query=False):
 def _precise_kernel(device):
     """The INT8 path in a faster schedule with the same arithmetic (csrc/sm120/precise): heads without NVFP4 tails only."""
     with torch.cuda.device(device):
-        image = Path(__file__).with_name("cubins") / "precise_sm120a.cubin"
+        image = cubin(device, "precise")
         return torch.cuda._utils._cuda_load_module(image.read_bytes(), ["wangp_dense_nvfp4_strided_q"])["wangp_dense_nvfp4_strided_q"]
 
 
@@ -56,7 +55,7 @@ SPLIT_MIN_KEY_BLOCKS = 16  # 64-key blocks per range at least
 @lru_cache(None)
 def _split_kernel(device):
     with torch.cuda.device(device):
-        image = Path(__file__).with_name("cubins") / "precise_split_sm120a.cubin"
+        image = cubin(device, "precise_split")
         return torch.cuda._utils._cuda_load_module(image.read_bytes(), ["wangp_dense_precise_split"])["wangp_dense_precise_split"]
 
 

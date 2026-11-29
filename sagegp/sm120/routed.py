@@ -7,7 +7,6 @@ fits the discarded components on pilot queries and scores them on held-out queri
 The estimated error budget applies across the heads of the current launch.
 """
 from functools import lru_cache
-from pathlib import Path
 
 import torch
 import triton
@@ -16,7 +15,7 @@ from triton.language.extra import libdevice
 
 from .. import hooks
 from . import dense, pilot
-from .common import _pack_pairs, _unpack_pairs, supported
+from .common import _pack_pairs, _unpack_pairs, cubin, supported
 from .values import pack_value
 
 
@@ -525,7 +524,6 @@ def _restore(x, settings):
 @lru_cache(None)
 def _kernels(device, fast, joint=False, split=False, single=False, keys=False):
     """The routed variants' kernels; keys: their images over ranges of the keys (dense.SPLIT_KEYS: the last wave's query blocks)."""
-    directory = Path(__file__).with_name("cubins") / "routed"
     variants = ("value32", "value64", "value96", "value128") if fast else ("score0", "score1", "score2", "score3")
     if joint or split or single:
         prefix = "single_" if single else "split_" if split else "joint_"
@@ -533,7 +531,7 @@ def _kernels(device, fast, joint=False, split=False, single=False, keys=False):
     symbol = "wangp_dense_routed_split" if keys else "wangp_dense_nvfp4_strided_q"
     suffix = "_keys" if keys else ""
     with torch.cuda.device(device):
-        kernels = tuple(torch.cuda._utils._cuda_load_module((directory / f"{v}{suffix}_sm120a.cubin").read_bytes(), [symbol])[symbol]
+        kernels = tuple(torch.cuda._utils._cuda_load_module(cubin(device, f"routed/{v}{suffix}").read_bytes(), [symbol])[symbol]
                         for v in variants)
         if joint or split or single:
             for kernel in kernels:

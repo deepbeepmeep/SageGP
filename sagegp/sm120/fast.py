@@ -9,7 +9,6 @@ Q's statistics when the queries are available (direct calls), otherwise its own.
 only (Newton-Schulz inverses and Schur downdates), so a call can be recorded in a CUDA graph.
 """
 from functools import lru_cache
-from pathlib import Path
 
 import torch
 import triton
@@ -17,7 +16,7 @@ import triton.language as tl
 
 from .. import hooks
 from . import dense
-from .common import _pack_pairs, _unpack_pairs, supported
+from .common import _pack_pairs, _unpack_pairs, cubin, supported
 
 UNIT = 0.125  # row unit of both packed operands; the kernel's dequantization is the constant UNIT * UNIT
 DAMP = 0.02  # metric damping, relative to its mean diagonal
@@ -36,7 +35,7 @@ def settings(recycle_query):
 
 @lru_cache(None)
 def _kernel(device):
-    image = Path(__file__).with_name("cubins") / "fixed_sm120a.cubin"
+    image = cubin(device, "fixed")
     with torch.cuda.device(device):
         name = "wangp_dense_nvfp4_strided_q"
         return torch.cuda._utils._cuda_load_module(image.read_bytes(), [name])[name]
@@ -188,7 +187,7 @@ def staged_quantize_q(q, settings):
 def _split_kernel(device):
     """The kernel over ranges of the keys (dense.SPLIT_KEYS: the last wave's query blocks)."""
     with torch.cuda.device(device):
-        image = Path(__file__).with_name("cubins") / "fixed_split_sm120a.cubin"
+        image = cubin(device, "fixed_split")
         return torch.cuda._utils._cuda_load_module(image.read_bytes(), ["wangp_dense_fast_split"])["wangp_dense_fast_split"]
 
 
