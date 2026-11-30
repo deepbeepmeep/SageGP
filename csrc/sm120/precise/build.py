@@ -9,7 +9,11 @@ that keep all their scores in INT8, with the same products and sums as SageAtten
 --split builds precise_split_sm120a.cubin instead: the same kernel over a range of the keys (blockIdx.z), each range writing its output
 and its log2-sum-exp at its own index (split_query.cu), merged by sagegp.sm120.dense for the query blocks of a part-filled last wave.
 
-python build.py [/path/to/SageAttention] [--split] [--nvcc /path/to/nvcc] [--ccbin /path/to/compiler]
+--lse builds precise_lse_sm120a.cubin: the same kernel over all the keys, also writing each query row's log2-sum-exp (lse_query.cu), for
+attentions split by keys and merged by their log-sum-exps (a cached prefix attended apart from the new keys).
+--arch sm_121a builds the images of compute capability 12.1 (named *_sm121a.cubin).
+
+python build.py [/path/to/SageAttention] [--split | --lse] [--arch sm_120a | sm_121a] [--nvcc /path/to/nvcc] [--ccbin /path/to/compiler]
 """
 import argparse
 import runpy
@@ -122,9 +126,13 @@ def main():
     parser.add_argument("sage_source", type=Path, nargs="?", default=BASE["ROOT"])
     parser.add_argument("--nvcc", default="nvcc")
     parser.add_argument("--ccbin")
-    parser.add_argument("--split", action="store_true")
+    variant = parser.add_mutually_exclusive_group()
+    variant.add_argument("--split", action="store_true")
+    variant.add_argument("--lse", action="store_true")
+    parser.add_argument("--arch", default="sm_120a", choices=["sm_120a", "sm_121a"])
     args = parser.parse_args()
-    source, image = ("split_query.cu", "precise_split_sm120a.cubin") if args.split else ("strided_query.cu", "precise_sm120a.cubin")
+    source, name = ("split_query.cu", "precise_split") if args.split else ("lse_query.cu", "precise_lse") if args.lse else ("strided_query.cu", "precise")
+    image = f"{name}_{args.arch.replace('_', '')}.cubin"
     with tempfile.TemporaryDirectory() as temp:
         work = Path(temp)
         BASE["write_headers"](work, args.sage_source)
@@ -133,9 +141,9 @@ def main():
         kernel.write_text(split_keys(scheduled) if args.split else scheduled, encoding="utf-8")
         for name in ("pv_stages.cuh", "xt_helpers.cuh", "int_qk.cuh", "i8_loop.cuh"):
             shutil.copyfile(HERE / name, work / "qattn" / name)
-        entry_source = (HERE / source) if args.split else (HERE.parent / source)
+        entry_source = (HERE / source) if args.split or args.lse else (HERE.parent / source)
         (work / source).write_text(entry(entry_source.read_text(encoding="utf-8")), encoding="utf-8")
-        command = [args.nvcc, "--cubin", "-arch=sm_120a", "-O3", "--use_fast_math", "-std=c++17"]
+        command = [args.nvcc, "--cubin", f"-arch={args.arch}", "-O3", "--use_fast_math", "-std=c++17"]
         if args.ccbin:
             command += ["-ccbin", args.ccbin]
         subprocess.run([*command, str(work / source), "-o", str(work / image)], cwd=work, check=True)

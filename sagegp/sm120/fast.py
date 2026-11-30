@@ -43,14 +43,15 @@ def _kernel(device):
 
 @lru_cache(None)
 def _signs(device):
-    generator = torch.Generator().manual_seed(1234)
-    return hooks.register_constant((torch.randint(0, 2, (128,), generator=generator).float() * 2 - 1).to(device))
+    generator = torch.Generator(device="cpu").manual_seed(1234)
+    signs = torch.randint(0, 2, (128,), generator=generator, device="cpu")
+    return hooks.register_constant((signs.float() * 2 - 1).to(device))
 
 
 @lru_cache(None)
 def _rotation(device):
     """The signed Hadamard matrix the packer applies (rows scaled by the signs), for the sampled statistics."""
-    h = torch.ones((1, 1))
+    h = torch.ones((1, 1), device="cpu", dtype=torch.float32)
     while h.size(0) < 128:
         h = torch.cat((torch.cat((h, h), 1), torch.cat((h, -h), 1)), 0)
     return hooks.register_constant((_signs(device)[:, None] * h.to(device) * 128 ** -0.5).contiguous())
