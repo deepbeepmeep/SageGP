@@ -124,10 +124,10 @@ def _rank(K, Q, W, ROPE, ORDER, MIXED, MEAN, N, ST, SH, QT, QH, RT, RH, RP: tl.c
     tl.store(MEAN + head * 128 + d, center)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["N", "PAD", "ST", "SH"])  # PAD follows the token count: a constexpr compiled again at each new length
 def _encode(X, W, ROPE, ORDER, MIXED, MEAN, OUT, SCALES, N, ST, SH, RT, RH, RP: tl.constexpr, RC: tl.constexpr,
             WH, EPS: tl.constexpr, PAIRS: tl.constexpr, INTERLEAVED: tl.constexpr, ROPE_FIRST: tl.constexpr,
-            R: tl.constexpr, PAD: tl.constexpr, RECYCLE: tl.constexpr = False):
+            R: tl.constexpr, PAD, RECYCLE: tl.constexpr = False):
     head, tile = tl.program_id(1), tl.program_id(0)
     row = tile * R + tl.arange(0, R)
     d = tl.arange(0, 128)
