@@ -93,12 +93,42 @@ def _merge_splits(P, L, O, T, H, OST, OSH, S: tl.constexpr, BT: tl.constexpr):
 
 
 @triton.jit
+def _norm_rope_halves(X, W, ROPE, base, row, ok, head, RT, RH, WH, EPS: tl.constexpr, R: tl.constexpr):
+    """_rows with a weighted RMSNorm then the split-half rotation of 64 pairs (cos / sin pairs contiguous in ROPE), with its arithmetic:
+    the norm's fixed lane order, the same roundings and products, but the partner of each channel taken from the other half of the
+    normalized row instead of a second load and norm, and each (cos, sin) pair read in one load. Keys 2.1x, copied queries 1.5x faster,
+    the same bits. Not for queries packed over their own rows: there ptxas spilled the rows (40 registers, 8.5 ms instead of 0.18)."""
+    c = tl.arange(0, 128)
+    x = tl.load(X + base[:, None] + c[None, :], ok[:, None], 0).to(tl.float32)
+    even, odd = tl.split(tl.reshape(tl.permute(tl.reshape(x, (R, 4, 32)), 0, 2, 1), (R, 32, 2, 2)))
+    x0, x2 = tl.split(even)
+    x1, x3 = tl.split(odd)
+    squares = tl.fma(x3, x3, tl.fma(x2, x2, tl.fma(x1, x1, x0 * x0)))
+    for stage in tl.static_range(5):  # _rows' FIXED_LANES order
+        left, right = tl.split(tl.permute(tl.reshape(squares, (R, 2, 16 >> stage)), 0, 2, 1))
+        squares = left + right
+    inv = libdevice.rsqrt(tl.reshape(squares, (R,)) / 128 + EPS)[:, None]
+    y = (x * inv * tl.load(W + head * WH + c).to(tl.float32)[None, :]).to(X.dtype.element_ty).to(tl.float32)
+    low, high = tl.split(tl.permute(tl.reshape(y, (R, 2, 64)), 0, 2, 1))
+    pair = tl.arange(0, 64)
+    cos, sin = tl.split(tl.load(ROPE + (row[:, None] * RT + head * RH + pair[None, :] * 2)[:, :, None] + tl.arange(0, 2)[None, None, :], ok[:, None, None], 0.).to(tl.float32))  # FP32 or 16-bit tables
+    return tl.reshape(tl.permute(tl.join(tl.fma(cos, low, -sin * high), tl.fma(sin, low, cos * high)), 0, 2, 1), (R, 128))
+
+
+@triton.jit
 def _read(X, W, ROPE, row, head, N, ST, SH, RT, RH, RP: tl.constexpr, RC: tl.constexpr, WH, EPS: tl.constexpr,
-          PAIRS: tl.constexpr, INTERLEAVED: tl.constexpr, ROPE_FIRST: tl.constexpr, R: tl.constexpr):
+          PAIRS: tl.constexpr, INTERLEAVED: tl.constexpr, ROPE_FIRST: tl.constexpr, R: tl.constexpr, BARRIER: tl.constexpr = False):
+    """The rows of the packers. BARRIER (a caller writing over its own rows): every read is done before it returns."""
     channel = tl.arange(0, 128)
-    return _rows(X, W, None, ROPE, None, row.to(tl.int64) * ST + head.to(tl.int64) * SH, row, row < N, channel, 0, head,
+    if not BARRIER and W is not None and ROPE is not None and PAIRS == 64 and RP == 2 and RC == 1 and not INTERLEAVED and not ROPE_FIRST:
+        return _norm_rope_halves(X, W, ROPE, row.to(tl.int64) * ST + head.to(tl.int64) * SH, row, row < N, head, RT, RH, WH, EPS,
+                                 R).to(X.dtype.element_ty).to(tl.float32)
+    x = _rows(X, W, None, ROPE, None, row.to(tl.int64) * ST + head.to(tl.int64) * SH, row, row < N, channel, 0, head,
                  0, RT, RH, 0, 0, WH, EPS, RP, RC, 128, PAIRS, W is not None, ROPE is not None,
                  False, R, True, INTERLEAVED, False, ROPE_FIRST, True).to(X.dtype.element_ty).to(tl.float32)
+    if BARRIER:
+        tl.debug_barrier()
+    return x
 
 
 @triton.jit
@@ -131,13 +161,12 @@ def _encode(X, W, ROPE, ORDER, MIXED, MEAN, OUT, SCALES, N, ST, SH, RT, RH, RP: 
     head, tile = tl.program_id(1), tl.program_id(0)
     row = tile * R + tl.arange(0, R)
     d = tl.arange(0, 128)
-    x = _read(X, W, ROPE, row, head, N, ST, SH, RT, RH, RP, RC, WH, EPS, PAIRS, INTERLEAVED, ROPE_FIRST, R)
+    # RECYCLE: one program owns each BF16 row; every read, including RoPE partners, is done in _read before packed bytes are written
+    # into the same rows
+    x = _read(X, W, ROPE, row, head, N, ST, SH, RT, RH, RP, RC, WH, EPS, PAIRS, INTERLEAVED, ROPE_FIRST, R, RECYCLE)
     if MEAN is not None:
         x = tl.where(row[:, None] < N, x - tl.load(MEAN + head * 128 + d)[None, :], 0.)
     if RECYCLE:
-        # One program owns each BF16 row. Finish all reads, including RoPE
-        # partners, before writing packed bytes into the same rows.
-        tl.debug_barrier()
         dest = OUT + 2 * (head.to(tl.int64) * SH + row[:, None].to(tl.int64) * ST)
     else:
         dest = OUT + (head * N + row[:, None]) * 128
