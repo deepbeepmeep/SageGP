@@ -19,6 +19,8 @@ from .common import _pack_pairs, cubin, recyclable_query
 from .rows import _rows
 from .values import pack_value
 
+fused_indexed_rope = True
+
 
 def eligible(batch, queries, keys, heads, kv_heads, dim, dtype):
     return (batch == 1 and 0 < heads == kv_heads <= 65535 and dim == 128 and dtype == torch.bfloat16
@@ -41,6 +43,19 @@ def _precise_kernel(device):
     with torch.cuda.device(device):
         image = cubin(device, "precise")
         return torch.cuda._utils._cuda_load_module(image.read_bytes(), ["wangp_dense_nvfp4_strided_q"])["wangp_dense_nvfp4_strided_q"]
+
+
+@lru_cache(None)
+def supports_masked_tail(device):
+    """Precise self-attention, with zero-padded V and an int32 live length on device."""
+    return cubin(device, "precise_padding").is_file()
+
+
+@lru_cache(None)
+def _padding_kernel(device):
+    with torch.cuda.device(device):
+        image = cubin(device, "precise_padding")
+        return torch.cuda._utils._cuda_load_module(image.read_bytes(), ["wangp_precise_padding"])["wangp_precise_padding"]
 
 
 # Split keys (precise and Fast modes, comparison switch): the query blocks of a launch's part-filled last wave run over ranges of the
@@ -117,7 +132,8 @@ def _norm_rope_halves(X, W, ROPE, base, row, ok, head, RT, RH, WH, EPS: tl.const
 
 @triton.jit
 def _read(X, W, ROPE, row, head, N, ST, SH, RT, RH, RP: tl.constexpr, RC: tl.constexpr, WH, EPS: tl.constexpr,
-          PAIRS: tl.constexpr, INTERLEAVED: tl.constexpr, ROPE_FIRST: tl.constexpr, R: tl.constexpr, BARRIER: tl.constexpr = False):
+          PAIRS: tl.constexpr, INTERLEAVED: tl.constexpr, ROPE_FIRST: tl.constexpr, R: tl.constexpr, BARRIER: tl.constexpr = False,
+          AXES=None):
     """The rows of the packers. BARRIER (a caller writing over its own rows): every read is done before it returns."""
     channel = tl.arange(0, 128)
     if not BARRIER and W is not None and ROPE is not None and PAIRS == 64 and RP == 2 and RC == 1 and not INTERLEAVED and not ROPE_FIRST:
@@ -125,7 +141,7 @@ def _read(X, W, ROPE, row, head, N, ST, SH, RT, RH, RP: tl.constexpr, RC: tl.con
                                  R).to(X.dtype.element_ty).to(tl.float32)
     x = _rows(X, W, None, ROPE, None, row.to(tl.int64) * ST + head.to(tl.int64) * SH, row, row < N, channel, 0, head,
                  0, RT, RH, 0, 0, WH, EPS, RP, RC, 128, PAIRS, W is not None, ROPE is not None,
-                 False, R, True, INTERLEAVED, False, ROPE_FIRST, True).to(X.dtype.element_ty).to(tl.float32)
+                 False, R, True, INTERLEAVED, False, ROPE_FIRST, True, AXES).to(X.dtype.element_ty).to(tl.float32)
     if BARRIER:
         tl.debug_barrier()
     return x
@@ -133,12 +149,20 @@ def _read(X, W, ROPE, row, head, N, ST, SH, RT, RH, RP: tl.constexpr, RC: tl.con
 
 @triton.jit
 def _rank(K, Q, W, ROPE, ORDER, MIXED, MEAN, N, ST, SH, QT, QH, RT, RH, RP: tl.constexpr, RC: tl.constexpr,
-          WH, EPS: tl.constexpr, PAIRS: tl.constexpr, INTERLEAVED: tl.constexpr, ROPE_FIRST: tl.constexpr, SAMPLE: tl.constexpr):
+          WH, EPS: tl.constexpr, PAIRS: tl.constexpr, INTERLEAVED: tl.constexpr, ROPE_FIRST: tl.constexpr, SAMPLE: tl.constexpr,
+          LENGTHS=None, AXES=None):
     head = tl.program_id(0)
-    row = tl.arange(0, SAMPLE) * (N - 1) // (SAMPLE - 1)
+    live = N if LENGTHS is None else tl.maximum(1, tl.minimum(N, tl.load(LENGTHS)))
+    row = tl.arange(0, SAMPLE) * (live - 1) // (SAMPLE - 1)
     d = tl.arange(0, 128)
-    keys = _read(K, W, ROPE, row, head, N, ST, SH, RT, RH, RP, RC, WH, EPS, PAIRS, INTERLEAVED, ROPE_FIRST, SAMPLE)
+    keys = _read(K, W, ROPE, row, head, N, ST, SH, RT, RH, RP, RC, WH, EPS, PAIRS, INTERLEAVED, ROPE_FIRST, SAMPLE, AXES=AXES)
     center = tl.sum(keys, 0) / SAMPLE
+    if LENGTHS is not None:
+        # Precise uses all INT8 channels. Only sample the live prefix, and
+        # skip the channel ranking and the independent mixed-flag clear.
+        tl.store(MIXED + head, 0)
+        tl.store(MEAN + head * 128 + d, center)
+        return
     keys -= center[None, :]
     importance = tl.sum(keys * keys, 0)
     if Q is not None:
@@ -157,15 +181,16 @@ def _rank(K, Q, W, ROPE, ORDER, MIXED, MEAN, N, ST, SH, QT, QH, RT, RH, RP: tl.c
 @triton.jit(do_not_specialize=["N", "PAD", "ST", "SH"])  # PAD follows the token count: a constexpr compiled again at each new length
 def _encode(X, W, ROPE, ORDER, MIXED, MEAN, OUT, SCALES, N, ST, SH, RT, RH, RP: tl.constexpr, RC: tl.constexpr,
             WH, EPS: tl.constexpr, PAIRS: tl.constexpr, INTERLEAVED: tl.constexpr, ROPE_FIRST: tl.constexpr,
-            R: tl.constexpr, PAD, RECYCLE: tl.constexpr = False):
+            R: tl.constexpr, PAD, RECYCLE: tl.constexpr = False, LENGTHS=None, AXES=None):
     head, tile = tl.program_id(1), tl.program_id(0)
     row = tile * R + tl.arange(0, R)
     d = tl.arange(0, 128)
     # RECYCLE: one program owns each BF16 row; every read, including RoPE partners, is done in _read before packed bytes are written
     # into the same rows
-    x = _read(X, W, ROPE, row, head, N, ST, SH, RT, RH, RP, RC, WH, EPS, PAIRS, INTERLEAVED, ROPE_FIRST, R, RECYCLE)
+    x = _read(X, W, ROPE, row, head, N, ST, SH, RT, RH, RP, RC, WH, EPS, PAIRS, INTERLEAVED, ROPE_FIRST, R, RECYCLE, AXES)
     if MEAN is not None:
-        x = tl.where(row[:, None] < N, x - tl.load(MEAN + head * 128 + d)[None, :], 0.)
+        live = N if LENGTHS is None else tl.minimum(N, tl.load(LENGTHS))
+        x = tl.where(row[:, None] < live, x - tl.load(MEAN + head * 128 + d)[None, :], 0.)
     if RECYCLE:
         dest = OUT + 2 * (head.to(tl.int64) * SH + row[:, None].to(tl.int64) * ST)
     else:
@@ -198,18 +223,30 @@ def _geometry(rope, norm, interleaved, rope_first):
 
 def _quantize(x, settings, key, q=None, rope=None, norm=(None, 0., None), interleaved=False, rope_first=False):
     _, n, heads, dim = x.shape
+    lengths = settings.get("valid_lengths") if key else None
+    if lengths is not None:
+        from ..padding import validate
+        validate(lengths, "masked", 1, x.device)
+        if not settings.get("int8_scores") or x.size(0) != 1:
+            raise ValueError("A device prefix requires single-sample Precise attention")
     if x.stride(-1) != 1:
         x = x.contiguous()
     strides = x.stride()[1:3]
+    axes = None
+    if isinstance(rope, tuple):
+        table, axes = rope
+        rope = table[None, :, None]
     offsets = _geometry(rope, norm, interleaved, rope_first)
+    if axes is not None:
+        offsets = (*offsets[:6], 3 * table.size(1), interleaved, rope_first)
     if key:
         order = torch.empty((heads, dim), dtype=torch.uint8, device=x.device)
         mixed = torch.empty((heads,), dtype=torch.uint8, device=x.device)
         center = torch.empty((heads, dim), dtype=torch.float32, device=x.device)
         qs = (0, 0) if q is None else q.stride()[1:3]
         sample = 32 if q is None else 128
-        _rank[(heads,)](x, q, norm[0], rope, order, mixed, center, n, *strides, *qs, *offsets, sample, num_warps=4)
-        if settings.get("int8_scores", False):  # precise: every score in INT8
+        _rank[(heads,)](x, q, norm[0], rope, order, mixed, center, n, *strides, *qs, *offsets, sample, lengths, axes, num_warps=4)
+        if lengths is None and settings.get("int8_scores", False):  # precise: every score in INT8
             mixed.zero_()
         settings.update(order=order, mixed=mixed)
     else:
@@ -223,7 +260,7 @@ def _quantize(x, settings, key, q=None, rope=None, norm=(None, 0., None), interl
         out = torch.empty((1, heads, n, dim), dtype=torch.int8, device=x.device)
     scales = torch.empty((heads, pad), dtype=torch.float32, device=x.device)
     _encode[(triton.cdiv(n, rows), heads)](x, norm[0], rope, order, mixed, center, out, scales, n, *strides,
-                                            *offsets, rows, pad, recycle, num_warps=4)
+                                            *offsets, rows, pad, recycle, lengths, axes, num_warps=4)
     if recycle:
         torch.autograd.graph.increment_version(x)
     return out, scales
@@ -248,9 +285,16 @@ def staged_quantize_q(q, settings):
 
 def _fuse(x, rope, norm, settings, key, interleaved, rope_first, quantize=None):
     weight, _, segments = norm
+    if isinstance(rope, tuple):
+        table, axes = rope
+        if (quantize is not None or table.ndim != 3 or table.size(2) != 2 or not (0 < table.size(1) * 3 <= 64)
+                or axes.shape != (x.size(1), 3) or axes.dtype != torch.int32 or axes.device != x.device or table.device != x.device
+                or not table.is_contiguous() or not axes.is_contiguous()):
+            return None
+    elif rope is not None and (rope.ndim not in (5, 6) or rope.shape[3] > 64):
+        return None
     if (segments is not None or x.stride(-1) != 1
-            or weight is not None and (weight.ndim not in (1, 2) or weight.shape[-1] != 128 or weight.stride(-1) != 1)
-            or rope is not None and (rope.ndim not in (5, 6) or rope.shape[3] > 64)):
+            or weight is not None and (weight.ndim not in (1, 2) or weight.shape[-1] != 128 or weight.stride(-1) != 1)):
         return None
     encode = _quantize if quantize is None else quantize
     return encode(x, settings, key, rope=rope, norm=norm, interleaved=interleaved, rope_first=rope_first)
@@ -266,11 +310,18 @@ def fused_warp_key(x, rope, norm, settings, *, interleaved, rope_first):
 
 def staged_attention(out, packed, settings, mask=None):
     precise = settings.get("int8_scores", False)
+    lengths = settings.get("valid_lengths")
+    if lengths is not None:
+        from ..padding import validate
+        validate(lengths, "masked", 1, out.device)
+        if not precise or out.size(0) != 1 or settings.get("full_query_rows"):
+            raise ValueError("A device prefix requires single-sample Precise attention")
+        return _staged_attention(out, packed, settings, mask, (_padding_kernel(out.device),), lengths=lengths)
     return _staged_attention(out, packed, settings, mask, (_precise_kernel(out.device),) if precise else None,
                              split_kernels=(_split_kernel(out.device),) if precise else ())
 
 
-def _staged_attention(out, packed, settings, mask, kernels=None, restore=None, shared_mem=32768, split_kernels=()):
+def _staged_attention(out, packed, settings, mask, kernels=None, restore=None, shared_mem=32768, split_kernels=(), *, lengths=None):
     """split_kernels: the kernels' images over ranges of the keys (wangp_dense_precise_split's arguments), each launched as its
     kernel is, for SPLIT_KEYS: the tail is planned for all heads (a routed launch's heads that chose another variant exit at once)."""
     if mask is not None:
@@ -301,7 +352,7 @@ def _staged_attention(out, packed, settings, mask, kernels=None, restore=None, s
             per_launch = max(1, (processors << 32) // (128 * n * h))
         else:
             per_launch = blocks
-        args = [q, k, v, out, qs, ks, vs, settings["mixed"], t, n, h, v.size(3), *out.stride()[1:3]]
+        args = [q, k, v, out, qs, ks, vs, settings["mixed"] if lengths is None else lengths, t, n, h, v.size(3), *out.stride()[1:3]]
         if strided_query:
             args.extend((q.stride(2), q.stride(1)))
         stream = torch.cuda.current_stream()

@@ -4,6 +4,11 @@ from . import _qattn_sm90
 _qattn_sm90 = torch.ops.sageattention_qattn_sm90
 
 
+@torch.library.register_fake("sageattention_qattn_sm90::padded_fp8")
+def padded_fp8_fake(q, k, v, out, qs, ks, vs, lengths, repeated, keys, scale):
+    return q.new_empty((0,), dtype=torch.float32)
+
+
 @torch.library.register_fake("sageattention_qattn_sm90::qk_int8_sv_f8_accum_f32_attn_inst_buf")
 def qk_int8_sv_f8_accum_f32_attn_inst_buf_fake_impl(
     query: torch.Tensor, 

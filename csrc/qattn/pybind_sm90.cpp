@@ -38,6 +38,8 @@ PyMODINIT_FUNC PyInit__qattn_sm90(void)
 
 // Defines the operators
 STABLE_TORCH_LIBRARY(sageattention_qattn_sm90, m) {
+    m.def("padded_fp8(Tensor q, Tensor k, Tensor v, Tensor(a!) out, Tensor qs, Tensor ks, Tensor vs, "
+          "Tensor lengths, bool repeated, int keys, float scale) -> Tensor");
     m.def("qk_int8_sv_f8_accum_f32_attn_inst_buf("
             "Tensor query, "
             "Tensor key, "
@@ -69,6 +71,7 @@ STABLE_TORCH_LIBRARY(sageattention_qattn_sm90, m) {
 
 // Registers CUDA implementations
 STABLE_TORCH_LIBRARY_IMPL(sageattention_qattn_sm90, CUDA, m) {
+    m.impl("padded_fp8", TORCH_BOX(padded_fp8));
     m.impl("qk_int8_sv_f8_accum_f32_attn_inst_buf", TORCH_BOX(qk_int8_sv_f8_accum_f32_attn_inst_buf));
     m.impl("qk_int8_sv_f8_accum_f32_fuse_v_scale_attn_inst_buf", TORCH_BOX(qk_int8_sv_f8_accum_f32_fuse_v_scale_attn_inst_buf));
 }

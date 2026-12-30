@@ -141,7 +141,11 @@ jobs:
           $Env:TORCH_CUDA_ARCH_LIST = "8.0 8.6 8.9 9.0 "
           if ($CudaVersion -ge [version]"12.8")
           {
-            $Env:TORCH_CUDA_ARCH_LIST += "12.0 "
+            $Env:TORCH_CUDA_ARCH_LIST += "10.0 12.0 "
+          }
+          if ($CudaVersion -ge [version]"12.9")
+          {
+            $Env:TORCH_CUDA_ARCH_LIST += "10.3 "
           }
           $Env:TORCH_CUDA_ARCH_LIST += $Env:EXTRA_CUDA_ARCH
 

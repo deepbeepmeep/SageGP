@@ -9,8 +9,8 @@ sageattn_fast(...)                   GeForce Blackwell: every score in NVFP4 (Sa
 sageattn3_blackwell(...)             sageattn_fast with SageAttention 3's signature (HND tensors).
 
 The SM120 kernels serve forward, non-causal, unmasked BF16 attention with the default softmax scale on equal-length Q and K
-(head width 128, or 256 for adaptive and fast); any other call runs SageAttention 2 (the sageattention package of this
-distribution), so the functions accept every call sageattention.sageattn accepts.
+(head width 128, or 256 for adaptive and fast). Explicit right padding routes to the CUDA or Triton kernels in padding.py.
+Other calls run SageAttention 2 (the sageattention package of this distribution).
 """
 import torch
 
@@ -59,7 +59,13 @@ def _sm120_attention(q, k, v, tensor_layout, kernel):
     return out
 
 
-def _attention(q, k, v, tensor_layout, is_causal, sm_scale, return_lse, mode, **kwargs):
+def _attention(q, k, v, tensor_layout, is_causal, sm_scale, return_lse, mode, valid_lengths=None, padding_mode=None, **kwargs):
+    if valid_lengths is not None or padding_mode is not None:
+        from . import padding
+        if kwargs.get('attn_mask') is not None or kwargs.keys() - {'attn_mask'}:
+            raise ValueError('Padding cannot be combined with a mask or extra attention options')
+        kind = padding.kernel_for(q, k, v, tensor_layout, valid_lengths, padding_mode, is_causal, sm_scale, return_lse)
+        return padding.attention(q, k, v, tensor_layout, valid_lengths, padding_mode, kind)
     kernel = _sm120_mode(q, k, v, tensor_layout, is_causal, sm_scale, return_lse, mode)
     if kernel is not None:
         return _sm120_attention(q, k, v, tensor_layout, kernel)
@@ -67,26 +73,36 @@ def _attention(q, k, v, tensor_layout, is_causal, sm_scale, return_lse, mode, **
     return _sage2(q, k, v, tensor_layout=tensor_layout, is_causal=is_causal, sm_scale=sm_scale, return_lse=return_lse, **kwargs)
 
 
-def sageattn(q, k, v, tensor_layout="HND", is_causal=False, sm_scale=None, return_lse=False, precision="precise", **kwargs):
+def sageattn(q, k, v, tensor_layout="HND", is_causal=False, sm_scale=None, return_lse=False, precision="precise", *,
+             valid_lengths=None, padding_mode=None, **kwargs):
     """SageAttention 2's sageattn with a precision choice: "precise" (default) or "adaptive". q, k, v: (batch, heads, tokens, dim)
-    for tensor_layout "HND", (batch, tokens, heads, dim) for "NHD"."""
+    for tensor_layout "HND", (batch, tokens, heads, dim) for "NHD". For right padding pass valid_lengths (one CUDA int32
+    per batch item) and padding_mode="masked" to exclude the suffix or "repeated" to count identical projected K/V rows."""
     if precision not in ("precise", "adaptive"):
         raise ValueError(f"precision must be 'precise' or 'adaptive', not {precision!r} (sageattn_fast runs the fast mode)")
-    return _attention(q, k, v, tensor_layout, is_causal, sm_scale, return_lse, precision, **kwargs)
+    return _attention(q, k, v, tensor_layout, is_causal, sm_scale, return_lse, precision,
+                      valid_lengths, padding_mode, **kwargs)
 
 
-def sageattn_fast(q, k, v, tensor_layout="HND", is_causal=False, sm_scale=None, return_lse=False, **kwargs):
+def sageattn_fast(q, k, v, tensor_layout="HND", is_causal=False, sm_scale=None, return_lse=False, *,
+                  valid_lengths=None, padding_mode=None, **kwargs):
     """Every score in NVFP4 on GeForce Blackwell; the calls it cannot serve run adaptive, then precise."""
-    return _attention(q, k, v, tensor_layout, is_causal, sm_scale, return_lse, "fast", **kwargs)
+    return _attention(q, k, v, tensor_layout, is_causal, sm_scale, return_lse, "fast",
+                      valid_lengths, padding_mode, **kwargs)
 
 
 def sageattn3_blackwell(q, k, v, attn_mask=None, is_causal=False, per_block_mean=True, **kwargs):
     """Drop-in for SageAttention 3's sageattn3_blackwell: (batch, heads, tokens, dim) tensors."""
     if attn_mask is not None:
         raise ValueError("sageattn3_blackwell does not take a mask")
-    return sageattn_fast(q, k, v, tensor_layout="HND", is_causal=is_causal)
+    return sageattn_fast(q, k, v, tensor_layout="HND", is_causal=is_causal,
+                         valid_lengths=kwargs.get('valid_lengths'), padding_mode=kwargs.get('padding_mode'))
 
 
-def kernel_for(q, k, v, tensor_layout="HND", is_causal=False, sm_scale=None, return_lse=False, precision="precise"):
-    """Which kernel a call would run: "fast", "adaptive", "wide", "precise" (the SageGP SM120 kernels) or "sageattention"."""
+def kernel_for(q, k, v, tensor_layout="HND", is_causal=False, sm_scale=None, return_lse=False, precision="precise", *,
+               valid_lengths=None, padding_mode=None):
+    """Report the SM120 kernel, padding_fp8, padding_triton or sageattention for this call."""
+    if valid_lengths is not None or padding_mode is not None:
+        from . import padding
+        return padding.kernel_for(q, k, v, tensor_layout, valid_lengths, padding_mode, is_causal, sm_scale, return_lse)
     return _sm120_mode(q, k, v, tensor_layout, is_causal, sm_scale, return_lse, precision) or "sageattention"

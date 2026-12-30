@@ -9,7 +9,7 @@ from triton.language.extra import libdevice
 @triton.jit
 def _rows(X, W, WROW, ROPE, MEAN, base, seq, ok, c, batch, head, RB, RS, RH, MB, MH, WH, EPS, RP: tl.constexpr, RC: tl.constexpr, D: tl.constexpr,
           PAIRS: tl.constexpr, NORM: tl.constexpr, ROTATE: tl.constexpr, HAS_MEAN: tl.constexpr, SUB: tl.constexpr, LANES: tl.constexpr,
-          INTERLEAVED: tl.constexpr, SEGMENTED: tl.constexpr, ROPE_FIRST: tl.constexpr, FIXED_LANES: tl.constexpr = False):
+          INTERLEAVED: tl.constexpr, SEGMENTED: tl.constexpr, ROPE_FIRST: tl.constexpr, FIXED_LANES: tl.constexpr = False, AXES=None):
     """The rows at base (one head; c spans D rounded up to a power of two, the channels beyond D are zeros): weighted RMSNorm in FP32
     rounded to the activation dtype (NORM; the weight row of each token from WROW with SEGMENTED, else that of the head at stride WH,
     0 for one row), the rotation of the first 2 * PAIRS channels in FP32 (ROTATE, cos / sin pairs of ROPE), minus the head's MEAN row
@@ -56,8 +56,14 @@ def _rows(X, W, WROW, ROPE, MEAN, base, seq, ok, c, batch, head, RB, RS, RH, MB,
         other = tl.load(X + base[:, None] + partner[None, :], inside, 0).to(tl.float32)
         if NORM and not ROPE_FIRST:
             other = (other * inv * tl.load(W + wrow + partner[None, :], (c < D)[None, :], 0).to(tl.float32)).to(X.dtype.element_ty).to(tl.float32)
-        angle = batch * RB + seq[:, None] * RS + head * RH + pair[None, :] * RP
         mask = ok[:, None] & rotated[None, :]
+        if AXES is None:
+            angle = batch * RB + seq[:, None] * RS + head * RH + pair[None, :] * RP
+        else:
+            # Each token carries three offsets into a shared table of cos/sin pairs.
+            width: tl.constexpr = PAIRS // 3
+            start = tl.load(AXES + seq[:, None] * 3 + (pair // width)[None, :], mask, 0)
+            angle = (start + (pair % width)[None, :]) * RP
         cos = tl.load(ROPE + angle, mask, 1.0).to(tl.float32)
         sin = tl.load(ROPE + angle + RC, mask, 0.0).to(tl.float32)
         first = leading[None, :]

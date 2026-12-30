@@ -43,13 +43,13 @@ uninstall `sageattention` first.
 ```
 pip uninstall -y sageattention
 # Windows
-pip install https://github.com/deepbeepmeep/SageGP/releases/download/v1.0.6/sagegp-1.0.6+cu130torch2.10.0andhigher-cp310-abi3-win_amd64.whl
+pip install https://github.com/deepbeepmeep/SageGP/releases/download/v1.0.7/sagegp-1.0.7+cu130torch2.10.0andhigher-cp310-abi3-win_amd64.whl
 # Linux (glibc 2.28 or newer)
-pip install https://github.com/deepbeepmeep/SageGP/releases/download/v1.0.6/sagegp-1.0.6+cu130torch2.10.0andhigher-cp310-abi3-linux_x86_64.whl
+pip install https://github.com/deepbeepmeep/SageGP/releases/download/v1.0.7/sagegp-1.0.7+cu130torch2.10.0andhigher-cp310-abi3-linux_x86_64.whl
 ```
 
 The wheels work with any Python from 3.10 and PyTorch 2.10 or newer built for CUDA 13 (PyTorch's stable ABI), on GPUs from the RTX 30
-series (Ampere: 8.0, 8.6; Ada: 8.9; Hopper: 9.0; Blackwell: 10.0, 12.0, 12.1).
+series (Ampere: 8.0, 8.6; Ada: 8.9; Hopper: 9.0; Blackwell: 10.0, 10.3, 12.0, 12.1).
 
 To build from source (CUDA toolkit 12.8 or newer, PyTorch installed):
 
@@ -58,6 +58,10 @@ git clone https://github.com/deepbeepmeep/SageGP
 cd SageGP
 pip install . --no-build-isolation
 ```
+
+For a multi-GPU distribution, set `TORCH_CUDA_ARCH_LIST` before building. The CUDA 13 build uses
+`8.0 8.9 9.0 10.0 10.3 12.0 12.1`. Include 10.3 explicitly for B300. Use a toolkit that lists each
+target in `nvcc --list-gpu-code`. Older wheels without the 10.3 image or Hopper padding operator need a rebuild.
 
 The RTX 50xx kernels are prebuilt (`sagegp/sm120/cubins`) and need no compiler. They need PyTorch 2.10 or newer and Triton 3.6 or newer
 (`triton-windows` on Windows). The scripts that rebuild them are in `csrc/sm120`.
@@ -82,6 +86,55 @@ with torch.inference_mode():
 `sageattn` keeps the signature of `sageattention.sageattn` (`tensor_layout`, `is_causal`, `sm_scale`, `return_lse`, ...) and adds
 `precision`. `sagegp.kernel_for(q, k, v, ...)` tells which kernel a call would run. Existing code that imports `sageattention` keeps
 working unchanged.
+
+### Right-padded attention
+
+Pass the prefix length **before** padding. Use a contiguous CUDA int32 vector of shape `(batch,)` on the same device as Q.
+Both modes keep the physical shapes and scale strides fixed. Update the length tensor in place for CUDA graph replay.
+
+```python
+# q, k and v use NHD layout here, with 512 physical keys per sample.
+lengths = torch.tensor([32], device=q.device, dtype=torch.int32)
+out = sagegp.sageattn(q, k, v, tensor_layout="NHD", valid_lengths=lengths, padding_mode="repeated")
+```
+
+- **`repeated`** counts every suffix row, including its contribution to the softmax denominator. The caller guarantees
+  identical projected K and V rows within each tail, after all positional operations. With 32 real keys above, all 480
+  copies still contribute. The kernel keeps the mixed quantization tile and reuses the products of complete identical tiles.
+- **`masked`** excludes the suffix and returns zero for an empty prefix. It clears ignored inputs before packing so they
+  cannot affect quantization. Choose it only when these keys are excluded by the model.
+
+The padding modes take noncausal FP16 or BF16 attention with default scale, 64 or 128 channels, no additional mask and no
+LSE output. Lengths are clamped to the physical bank. HND, NHD and grouped query attention are supported.
+Precise, Adaptive and Fast use the same padding kernels. `kernel_for` returns `padding_fp8` on Hopper (SM90) and
+Blackwell SM100/103, including partial final tiles, and on Ada and GeForce Blackwell for multiples of 64.
+Other layouts use `padding_triton` with INT8 Q/K and FP16 values.
+The latter also works with the Turing SageAttention 1 stack and Triton 3.2. Warm up before capture. The kernel depends
+on the mode and physical layout, while the length values stay on the GPU. Plain calls keep the existing dispatch.
+
+For staged self-attention with zero padded projections, WanGP's attention kit accepts `right_padded=True`
+and a boolean prefix mask of shape `(batch, 1, tokens)`. The Triton path uses `padding.masked_per_block`
+with that contiguous mask and the existing Sage1 or Sage2 packed tensors. It skips whole unused key tiles
+and masks the final partial tile. The mask stays on the GPU and changing its contents can reuse the same graph.
+
+For a projected text cache, `padding.store_compact` trims **after** quantization. Keep the original scales.
+For capacity C (a multiple of 16 at least as large as the valid prefix), retain C+2 INT8 K rows (C+5 with Ada or Hopper per-thread scales) and C+16
+FP8 V columns or C+1 FP16 V rows. Pass `logical_keys` equal to the original length to `padding.fp8` or
+`padding.per_block`. The additional K codes preserve the mixed tile and the first completely padded tile. The original
+length must be a multiple of 64 with at least two fully repeated tiles after C on the 64-row paths.
+Hopper uses multiples of 128, at least 256 keys and C at most 128. Keep lengths within the
+chosen capacity on replay and select a different bank outside capture for a longer prompt.
+For many queries with a one-tile prefix, FP8 attention stages two ordinary 64-row tiles once
+per call. This temporary storage is independent of query length and is reused across layers.
+
+Hopper uses the dense kernel's 64-query by 128-key WGMMA tiles, FP32 accumulation and E4M3 values scaled to 448.
+It expands compact codes into two temporary 128-row tiles. Repeated interior tiles share a product and keep the
+FP32 additions in order. The final tile keeps its own rounding. Build this operator with `_qattn_sm90` in setup.py.
+Ada and GeForce CUDA images are built by `csrc/sm89/build_padding.py` from the pinned SageAttention headers.
+SM100 and SM103 share a native `tcgen05.mma` FP8 kernel for dense and padded attention.
+They use per-warp Q/K packing, FP16 tile accumulators and FP32 outer accumulation.
+Rebuild the images before packaging with `python csrc/sm100/build.py --ptxas /path/to/cuda-13/bin/ptxas`
+using Triton 3.6. The build checks that Triton emitted the native FP8 instruction.
 
 ### When the RTX 50xx kernels apply
 

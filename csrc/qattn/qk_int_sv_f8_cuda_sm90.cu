@@ -149,14 +149,14 @@ __device__ __forceinline__ void arrive(uint64_t* bar) {
     );
 }
 
-template<uint32_t CTA_Q, uint32_t CTA_K, uint32_t NUM_THREADS, uint32_t head_dim, QuantGranularity Q_GRAN, QuantGranularity K_GRAN, typename DTypeOut, MaskMode mask_mode = MaskMode::kNone, bool return_lse = false, bool fuse_v_scale=false>
+template<uint32_t CTA_Q, uint32_t CTA_K, uint32_t NUM_THREADS, uint32_t head_dim, QuantGranularity Q_GRAN, QuantGranularity K_GRAN, typename DTypeOut, MaskMode mask_mode = MaskMode::kNone, bool return_lse = false, bool fuse_v_scale=false, bool padded=false>
 __global__ void qk_int8_sv_f8_attn_kernel(const __grid_constant__ CUtensorMap tensorMapQ, 
                                         const __grid_constant__ CUtensorMap tensorMapK,
                                         const __grid_constant__ CUtensorMap tensorMapV,
                                         float *__restrict__ Q_scale, float *__restrict__ K_scale, float *__restrict__ V_scale,
                                         DTypeOut* O, float *__restrict__ Lse, uint32_t stride_bz_o, uint32_t stride_h_o, uint32_t stride_seq_o,
                                         const uint32_t qo_len, const uint32_t kv_len, const uint32_t num_kv_groups,
-                                        float sm_scale)
+                                        float sm_scale, const int* lengths, bool repeated, uint32_t stored, bool prefix_mask)
 {
   static_assert(NUM_THREADS == 128);
   static_assert(CTA_Q <= CTA_K);
@@ -175,6 +175,39 @@ __global__ void qk_int8_sv_f8_attn_kernel(const __grid_constant__ CUtensorMap te
   const uint32_t head_id = blockIdx.y;
   const uint32_t num_qo_heads = gridDim.y;
   const uint32_t kv_head_id = head_id / num_kv_groups;
+
+  // Keep the original K-scale pitch across the batch. Only the visible
+  // range changes on graph replay. A compact bank contains two TMA tiles.
+  uint32_t live = kv_len;
+  if constexpr (padded) {
+    if (prefix_mask) {
+      // The staged projection already has this mask. Find its first zero
+      // without a separate reduction, including all-live and empty prefixes.
+      const auto* mask = reinterpret_cast<const uint8_t*>(lengths) + batch_id * kv_len;
+      if (!mask[kv_len - 1]) {
+        uint32_t lo = 0, hi = kv_len - 1;
+        while (lo < hi) {
+          const uint32_t mid = lo + (hi - lo) / 2;
+          if (mask[mid]) lo = mid + 1;
+          else hi = mid;
+        }
+        live = lo;
+      }
+    } else {
+      live = min(kv_len, uint32_t(max(0, lengths[batch_id])));
+    }
+  }
+  const uint32_t visible = padded && !repeated ? live : kv_len;
+  if constexpr (padded) {
+    if (!visible) {
+      for (uint32_t i = threadIdx.x; i < CTA_Q * head_dim; i += NUM_THREADS) {
+        const uint32_t row = bx * CTA_Q + i / head_dim;
+        if (row < qo_len)
+          reinterpret_cast<uint16_t*>(O)[batch_id * stride_bz_o + head_id * stride_h_o + row * stride_seq_o + i % head_dim] = 0;
+      }
+      return;
+    }
+  }
 
   sm_scale *= math::log2e;
 
@@ -275,16 +308,21 @@ __global__ void qk_int8_sv_f8_attn_kernel(const __grid_constant__ CUtensorMap te
   // wait for Q
   wait(&barrier_Q, 0);
 
-  const uint32_t num_iterations = div_ceil(
+  const uint32_t total = div_ceil(
       mask_mode == MaskMode::kCausal
           ? min(kv_len, (bx + 1) * CTA_Q)
-          : kv_len,
+          : visible,
       CTA_K);
+  // The last tile has a different dequantization order. Keep it separate,
+  // and reuse one interior WGMMA result for the full identical tiles.
+  const uint32_t num_iterations = padded && repeated ? min(total, div_ceil(live, CTA_K) + 2U) : total;
 
   int p = 1;
   for (uint32_t iter = 1; iter < num_iterations; iter++)
   { 
     p ^= 1;
+    const uint32_t copies = padded && iter + 1 == num_iterations ? 1 + total - num_iterations : 1;
+    const uint32_t next = padded ? min((iter + copies - 1) * CTA_K, ((stored - 1) / CTA_K) * CTA_K) : iter * CTA_K;
 
     float dequant_scale = q_scale * K_scale[k_scale_idx + (iter - 1) * k_scale_advance_offset];
     sm_scale = original_sm_scale * dequant_scale;
@@ -312,7 +350,7 @@ __global__ void qk_int8_sv_f8_attn_kernel(const __grid_constant__ CUtensorMap te
     if (threadIdx.x == 0)
     {
       expect_bytes<(CTA_K * head_dim) * sizeof(int8_t)>(&barrier_K);
-      load_async_4D(sK, &tensorMapK, &barrier_K, 0, iter * CTA_K, kv_head_id, batch_id);
+      load_async_4D(sK, &tensorMapK, &barrier_K, 0, next, kv_head_id, batch_id);
     }
 
     // convert RS to float
@@ -333,15 +371,18 @@ __global__ void qk_int8_sv_f8_attn_kernel(const __grid_constant__ CUtensorMap te
 
     update_mdo<num_tiles_q, num_tiles_k, num_tiles_v, false, true, false>(RS_f32, RO, m, d, sm_scale);
 
-    // accumulate d on thread basis
+    // Repeat the FP32 additions in dense order after the running maximum
+    // has been updated. Repeating an identical tile leaves it unchanged.
 #pragma unroll
     for (uint32_t fq = 0; fq < num_tiles_q; fq++)
     {
-#pragma unrol
-      for (uint32_t fk = 0; fk < num_tiles_k; fk++)
-      {
-        d[fq][0] += (RS_f32[fq][fk][0] + RS_f32[fq][fk][1] + RS_f32[fq][fk][4] + RS_f32[fq][fk][5]);
-        d[fq][1] += (RS_f32[fq][fk][2] + RS_f32[fq][fk][3] + RS_f32[fq][fk][6] + RS_f32[fq][fk][7]);
+      for (uint32_t copy = 0; copy < copies; ++copy) {
+#pragma unroll
+        for (uint32_t fk = 0; fk < num_tiles_k; fk++)
+        {
+          d[fq][0] += (RS_f32[fq][fk][0] + RS_f32[fq][fk][1] + RS_f32[fq][fk][4] + RS_f32[fq][fk][5]);
+          d[fq][1] += (RS_f32[fq][fk][2] + RS_f32[fq][fk][3] + RS_f32[fq][fk][6] + RS_f32[fq][fk][7]);
+        }
       }
     }
 
@@ -376,7 +417,8 @@ __global__ void qk_int8_sv_f8_attn_kernel(const __grid_constant__ CUtensorMap te
 #pragma unroll
         for (uint32_t k = 0; k < 8; k++)
         {
-          RO[fq][fv][k] += RO_temp[fq][fv][k];
+          for (uint32_t copy = 0; copy < copies; ++copy)
+            RO[fq][fv][k] = __fadd_rn(RO[fq][fv][k], RO_temp[fq][fv][k]);
         }
       }
     }
@@ -385,14 +427,14 @@ __global__ void qk_int8_sv_f8_attn_kernel(const __grid_constant__ CUtensorMap te
     if (threadIdx.x == 0)
     {
       expect_bytes<(CTA_K * head_dim) * sizeof(int8_t)>(&barrier_V);
-      load_async_4D(sV, &tensorMapV, &barrier_V, iter * CTA_K, 0, kv_head_id, batch_id);
+      load_async_4D(sV, &tensorMapV, &barrier_V, next, 0, kv_head_id, batch_id);
     }
   }
 
   { 
     p ^= 1;
 
-    float dequant_scale = q_scale * K_scale[k_scale_idx + (num_iterations - 1) * k_scale_advance_offset];
+    float dequant_scale = q_scale * K_scale[k_scale_idx + (total - 1) * k_scale_advance_offset];
     sm_scale = original_sm_scale;
 
     // wait for K
@@ -441,7 +483,7 @@ __global__ void qk_int8_sv_f8_attn_kernel(const __grid_constant__ CUtensorMap te
         for (uint32_t k = 0; k < 8; k++)
         {
           const uint32_t q_idx = Q_idx_lane_base + fq * 64 + 8 * ((k % 4) / 2);
-          const uint32_t k_idx = (num_iterations - 1) * CTA_K + fk * 16 + 2 * (lane_id % 4) + 8 * (k / 4) + k % 2;
+          const uint32_t k_idx = (total - 1) * CTA_K + fk * 16 + 2 * (lane_id % 4) + 8 * (k / 4) + k % 2;
 
           bool is_out_of_bounds;
 
@@ -451,7 +493,7 @@ __global__ void qk_int8_sv_f8_attn_kernel(const __grid_constant__ CUtensorMap te
           }
           else
           {
-            is_out_of_bounds = (k_idx >= kv_len);
+            is_out_of_bounds = (k_idx >= visible);
           }
 
           if (is_out_of_bounds)
@@ -753,7 +795,7 @@ Tensor qk_int8_sv_f8_accum_f32_attn_inst_buf(
               reinterpret_cast<DTypeOut*>(output.data_ptr()),
               (RETURN_LSE) ? reinterpret_cast<float*>(lse.data_ptr()) : nullptr,
               stride_bz_o, stride_h_o, stride_seq_o,
-              qo_len, kv_len, num_kv_groups, sm_scale);
+              qo_len, kv_len, num_kv_groups, sm_scale, nullptr, false, kv_len, false);
           });
         });
       });
@@ -763,7 +805,7 @@ Tensor qk_int8_sv_f8_accum_f32_attn_inst_buf(
   return lse;
 }
 
-Tensor qk_int8_sv_f8_accum_f32_fuse_v_scale_attn_inst_buf(
+static Tensor scaled_attention(
                     Tensor query,
                     Tensor key,
                     Tensor value,
@@ -775,7 +817,8 @@ Tensor qk_int8_sv_f8_accum_f32_fuse_v_scale_attn_inst_buf(
                     int64_t is_causal,
                     int64_t qk_quant_gran,
                     double sm_scale,
-                    int64_t return_lse)
+                    int64_t return_lse,
+                    const Tensor* lengths, bool repeated, int64_t logical_keys)
 {
   CHECK_CUDA(query);
   CHECK_CUDA(key);
@@ -864,6 +907,25 @@ Tensor qk_int8_sv_f8_accum_f32_fuse_v_scale_attn_inst_buf(
     assert(value.size(1) == num_kv_heads);
   }
 
+  const int stored = kv_len;
+  const bool prefix_mask = lengths && lengths->scalar_type() == torch::headeronly::ScalarType::Bool;
+  if (lengths) {
+    const auto& valid = *lengths;
+    CHECK_CUDA(valid);
+    CHECK_CONTIGUOUS(valid);
+    if (prefix_mask) {
+      STD_TORCH_CHECK(!repeated && logical_keys == stored, "Expected a masked Hopper bank");
+      CHECK_SHAPE(valid, batch_size, 1, logical_keys);
+    } else {
+      CHECK_DTYPE(valid, torch::headeronly::ScalarType::Int);
+      CHECK_SHAPE(valid, batch_size);
+    }
+    STD_TORCH_CHECK(valid.device() == query.device() && stored > 0 && num_kv_heads > 0 &&
+                    (logical_keys == stored || (repeated && stored == 256 && logical_keys > stored && logical_keys % 128 == 0)) &&
+                    logical_keys <= INT32_MAX, "Invalid Hopper padding bank");
+    CHECK_SHAPE(value, batch_size, head_dim, num_kv_heads, int64_t(div_ceil(stored, 128) * 128));
+    kv_len = int(logical_keys);
+  }
   if (num_qo_heads % num_kv_heads != 0) {
     std::ostringstream err_msg;
     err_msg << "num_qo_heads (" << num_qo_heads << ") must be divisible by num_kv_heads (" << num_kv_heads << ")";
@@ -889,7 +951,7 @@ Tensor qk_int8_sv_f8_accum_f32_fuse_v_scale_attn_inst_buf(
 
             constexpr MaskMode mask_mode = IS_CAUSAL ? MaskMode::kCausal : MaskMode::kNone;
 
-            assert(value.size(3) >= div_ceil(kv_len, CTA_K) * CTA_K);
+            assert(value.size(3) >= div_ceil(stored, CTA_K) * CTA_K);
 
             if constexpr (QK_QUANT_GRAN == static_cast<int>(QuantGranularity::kPerWarp))
             {
@@ -911,10 +973,15 @@ Tensor qk_int8_sv_f8_accum_f32_fuse_v_scale_attn_inst_buf(
             const auto device_guard = make_device_guard(query);
             const auto stream = get_current_cuda_stream(query);
             CUtensorMap tma_map_Q = create_tensor_map_4D<CTA_Q, HEAD_DIM>(reinterpret_cast<int8_t*>(query.data_ptr()), batch_size, num_qo_heads, qo_len, HEAD_DIM, stride_bz_q, stride_h_q, stride_seq_q);
-            CUtensorMap tma_map_K = create_tensor_map_4D<CTA_K, HEAD_DIM>(reinterpret_cast<int8_t*>(key.data_ptr()), batch_size, num_kv_heads, kv_len, HEAD_DIM, stride_bz_k, stride_h_k, stride_seq_k);
+            CUtensorMap tma_map_K = create_tensor_map_4D<CTA_K, HEAD_DIM>(reinterpret_cast<int8_t*>(key.data_ptr()), batch_size, num_kv_heads, stored, HEAD_DIM, stride_bz_k, stride_h_k, stride_seq_k);
             CUtensorMap tma_map_V = create_tensor_map_4D<HEAD_DIM, CTA_K>(reinterpret_cast<int8_t*>(value.data_ptr()), batch_size, num_kv_heads, HEAD_DIM, value.size(3), stride_bz_v, stride_h_v, stride_d_v);
 
             auto* kernel = qk_int8_sv_f8_attn_kernel<CTA_Q, CTA_K, NUM_THREADS, HEAD_DIM,  static_cast<QuantGranularity>(QK_QUANT_GRAN), static_cast<QuantGranularity>(QK_QUANT_GRAN), DTypeOut, mask_mode, RETURN_LSE, true>;
+            if constexpr (!IS_CAUSAL && !RETURN_LSE && QK_QUANT_GRAN == static_cast<int>(QuantGranularity::kPerThread)) {
+              if (lengths)
+                kernel = qk_int8_sv_f8_attn_kernel<CTA_Q, CTA_K, NUM_THREADS, HEAD_DIM, QuantGranularity::kPerThread,
+                                                   QuantGranularity::kPerThread, DTypeOut, MaskMode::kNone, false, true, true>;
+            }
             size_t sMemSize = CTA_Q * HEAD_DIM * sizeof(int8_t) + CTA_K * HEAD_DIM * sizeof(int8_t) + CTA_K * HEAD_DIM * sizeof(int8_t);
             cudaFuncSetAttribute(
                 kernel,
@@ -931,7 +998,8 @@ Tensor qk_int8_sv_f8_accum_f32_fuse_v_scale_attn_inst_buf(
               reinterpret_cast<DTypeOut*>(output.data_ptr()),
               (RETURN_LSE) ? reinterpret_cast<float*>(lse.data_ptr()) : nullptr,
               stride_bz_o, stride_h_o, stride_seq_o,
-              qo_len, kv_len, num_kv_groups, sm_scale);
+              qo_len, kv_len, num_kv_groups, sm_scale,
+              lengths ? reinterpret_cast<const int*>(lengths->data_ptr()) : nullptr, repeated, stored, prefix_mask);
           });
         });
       });
@@ -939,4 +1007,16 @@ Tensor qk_int8_sv_f8_accum_f32_fuse_v_scale_attn_inst_buf(
   });
 
   return lse;
+}
+
+Tensor qk_int8_sv_f8_accum_f32_fuse_v_scale_attn_inst_buf(
+    Tensor q, Tensor k, Tensor v, Tensor out, Tensor qs, Tensor ks, Tensor vs,
+    int64_t layout, int64_t causal, int64_t gran, double scale, int64_t lse) {
+  return scaled_attention(q, k, v, out, qs, ks, vs, layout, causal, gran, scale, lse, nullptr, false, 0);
+}
+
+Tensor padded_fp8(Tensor q, Tensor k, Tensor v, Tensor out, Tensor qs, Tensor ks, Tensor vs,
+                  Tensor lengths, bool repeated, int64_t keys, double scale) {
+  return scaled_attention(q, k, v, out, qs, ks, vs, 0, 0, static_cast<int>(QuantGranularity::kPerThread),
+                          scale, 0, &lengths, repeated, keys);
 }

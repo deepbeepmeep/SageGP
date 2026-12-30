@@ -405,7 +405,9 @@ __global__ void MeanScaleKernel(T *__restrict__ input, int8_t *__restrict__ outp
   __syncthreads();
 
   float mean_val = s_mean_val;
-  float recp_scale = scale_max / s_amax_val;
+  // A fully padded sample or a constant centered channel has zero range.
+  // Keep the zero dequantization scale and store zero codes, avoiding 0 * inf.
+  float recp_scale = s_amax_val == 0.f ? 0.f : scale_max / s_amax_val;
 
   // recalculate num_iters to cover all fp8 output tokens to prevent nan in random initialization
   uint32_t padded_num_tokens = (num_tokens + pad_size - 1) / pad_size * pad_size;

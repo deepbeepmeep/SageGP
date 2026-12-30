@@ -18,6 +18,9 @@
 
 using torch::stable::Tensor;
 
+Tensor padded_fp8(Tensor q, Tensor k, Tensor v, Tensor out, Tensor qs, Tensor ks, Tensor vs,
+                  Tensor lengths, bool repeated, int64_t keys, double scale);
+
 Tensor qk_int8_sv_f8_accum_f32_attn_inst_buf(
                     Tensor query,
                     Tensor key,

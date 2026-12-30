@@ -188,7 +188,7 @@ if not SKIP_CUDA_BUILD:
 
             # capability: "8.0+PTX" -> num: "80"
             num = capability.split("+")[0].replace(".", "")
-            if num in {"90", "100", "120", "121"}:
+            if num in {"90", "100", "103", "120", "121"}:
                 # need to use sm90a instead of sm90 to use wgmma ptx instruction.
                 # need to use sm120a to use mxfp8/mxfp4/nvfp4 instructions.
                 num += "a"
@@ -217,7 +217,7 @@ if not SKIP_CUDA_BUILD:
             )
         )
 
-    if has_capability(("8.9", "10.0", "12.0", "12.1")):
+    if has_capability(("8.9", "10.0", "10.3", "12.0", "12.1")):
         ext_modules.append(
             CUDAExtension(
                 name="sageattention._qattn_sm89",
@@ -233,7 +233,7 @@ if not SKIP_CUDA_BUILD:
                 ],
                 extra_compile_args={
                     "cxx": CXX_FLAGS,
-                    "nvcc": get_nvcc_flags(["8.9", "10.0", "12.0", "12.1"]),
+                    "nvcc": get_nvcc_flags(["8.9", "10.0", "10.3", "12.0", "12.1"]),
                 },
                 extra_link_args=LINK_FLAGS,
                 py_limited_api=True,
@@ -267,7 +267,7 @@ if not SKIP_CUDA_BUILD:
             ],
             extra_compile_args={
                 "cxx": CXX_FLAGS,
-                "nvcc": get_nvcc_flags(["8.0", "8.9", "9.0", "10.0", "12.0", "12.1"]),
+                "nvcc": get_nvcc_flags(["8.0", "8.9", "9.0", "10.0", "10.3", "12.0", "12.1"]),
             },
             extra_link_args=LINK_FLAGS,
             py_limited_api=True,
@@ -317,7 +317,7 @@ if not SKIP_CUDA_BUILD:
 
 setup(
     name='sagegp',
-    version='1.0.6' + os.environ.get("SAGEATTENTION_WHEEL_VERSION_SUFFIX", ""),
+    version='1.0.7' + os.environ.get("SAGEATTENTION_WHEEL_VERSION_SUFFIX", ""),
     author='DeepBeepMeep (SageGP), SageAttention team (SageAttention 2), woct0rdho (Windows and stable ABI builds)',
     license='Apache 2.0 License',
     description='SageAttention 2 for every GPU, with faster precise, adaptive and fast (FP4) attention on GeForce Blackwell.',
@@ -325,7 +325,8 @@ setup(
     long_description_content_type='text/markdown',
     url='https://github.com/deepbeepmeep/SageGP',
     packages=find_packages(include=['sageattention', 'sageattention.*', 'sagegp', 'sagegp.*']),
-    package_data={'sagegp.sm120': ['cubins/*.cubin', 'cubins/*/*.cubin'], 'sagegp.sm89': ['cubins/*.fatbin']},
+    package_data={'sagegp.sm120': ['cubins/*.cubin', 'cubins/*/*.cubin'], 'sagegp.sm89': ['cubins/*.fatbin'],
+                  'sagegp.sm100': ['cubins/*.cubin', 'cubins/shared.json']},
     python_requires='>=3.10',
     ext_modules=ext_modules,
     cmdclass=cmdclass,
