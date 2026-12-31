@@ -12,3 +12,8 @@ Further modifications: 64-bit offsets in the Triton kernels (SageAttention pull 
 
 The GeForce Blackwell kernels (sagegp/sm120, csrc/sm120) are built from SageAttention 2.2's CUDA headers, read from this
 repository's history and modified at build time by the scripts of csrc/sm120.
+
+The Sage3 GP dense FP4 kernels include code adapted from NVIDIA Sana Sol-Attn2,
+licensed under Apache-2.0. See sagegp/sm120/sage3/NOTICE.md for attribution
+and sagegp/sm120/sage3/LICENSE.txt for the WanGP Community License 2.0 terms
+applicable to the WanGP additions.

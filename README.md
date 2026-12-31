@@ -19,17 +19,17 @@ without writing any code, [try WanGP](https://github.com/deepbeepmeep/Wan2GP).
 |------|------|--------------|
 | `sageattn(..., precision="precise")` (default) | all | SageAttention 2: INT8 scores, FP8 values. On RTX 50xx, SageGP's INT8 kernel in a faster schedule (about 8 % faster on long sequences) at about SageAttention 2's error. |
 | `sageattn(..., precision="adaptive")` | RTX 50xx | Each head keeps the score and value widths its current activations need within an error budget: part of the scores in NVFP4, part of the values dropped when they carry nothing. The speed depends on the content. |
-| `sageattn_fast(...)` / `sageattn3_blackwell(...)` | RTX 50xx | Sage3 GP uses error-feedback NVFP4 scores. The dense hybrid uses Sol-Exp and FP4 probability/value products. The previous Fast kernel with FP8 values remains available for other layouts. |
+| `sageattn_fast(...)` / `sageattn3_blackwell(...)` | RTX 50xx | Sage3 GP uses error-feedback NVFP4 scores. The dense FP4 kernel uses Sol-Exp and FP4 probability/value products. The previous Fast kernel with FP8 values remains available for other layouts. |
 
 Calls the RTX 50xx kernels do not serve run SageAttention 2, so every function accepts any call `sageattention.sageattn` accepts. Fast
 hands the calls it cannot serve to Adaptive, then to Precise.
 
 ### Dense Sage3 GP
 
-Install [SparseGP 1.2.3](https://github.com/deepbeepmeep/SparseGP/releases/tag/v1.2.3) or newer for `sparsegp.hybrid`.
+Both SageGP wheels include the dense FP4 kernels for SM120a and SM121a.
 For contiguous BF16 NHD self-attention over 8192 tokens with 128 channels per head,
-`sageattn_fast(q, k, v, tensor_layout="NHD")` selects the dense hybrid automatically.
-Use `kernel_for(q, k, v, tensor_layout="NHD", precision="fast")` to check for `"hybrid"`.
+`sageattn_fast(q, k, v, tensor_layout="NHD")` selects the dense FP4 kernel automatically.
+Use `kernel_for(q, k, v, tensor_layout="NHD", precision="fast")` to check for `"dense_fp4"`.
 HND views backed by contiguous NHD storage work too. Head-major inputs retain
 the strided fallback to avoid layout copies. The same optional `conditioning=(layout, rows)`
 argument works for both calls.
@@ -57,16 +57,14 @@ from video generations, on a GeForce RTX 50-series GPU:
 ## Installation
 
 SageGP contains the `sageattention` package (SageAttention 2.2 and its CUDA kernels) and the `sagegp` package. It replaces SageAttention:
-uninstall `sageattention` first. The last command adds the dense Sage3 GP kernels for both platforms.
+uninstall `sageattention` first.
 
 ```
 pip uninstall -y sageattention
 # Windows
-pip install https://github.com/deepbeepmeep/SageGP/releases/download/v1.0.8/sagegp-1.0.8+cu130torch2.10.0andhigher-cp310-abi3-win_amd64.whl
+pip install https://github.com/deepbeepmeep/SageGP/releases/download/v1.0.9/sagegp-1.0.9+cu130torch2.10.0andhigher-cp310-abi3-win_amd64.whl
 # Linux (glibc 2.28 or newer)
-pip install https://github.com/deepbeepmeep/SageGP/releases/download/v1.0.8/sagegp-1.0.8+cu130torch2.10.0andhigher-cp310-abi3-linux_x86_64.whl
-# Both platforms
-pip install https://github.com/deepbeepmeep/SparseGP/releases/download/v1.2.3/sparsegp-1.2.3-py3-none-any.whl
+pip install https://github.com/deepbeepmeep/SageGP/releases/download/v1.0.9/sagegp-1.0.9+cu130torch2.10.0andhigher-cp310-abi3-linux_x86_64.whl
 ```
 
 The wheels work with any Python from 3.10 and PyTorch 2.10 or newer built for CUDA 13 (PyTorch's stable ABI), on GPUs from the RTX 30
@@ -239,7 +237,7 @@ SageGP keeps the same speed and packs Q and K so that the score error is 50 to 7
 - **Graph-safe linear algebra**: the spread matrices are computed with Newton-Schulz inverses and Schur downdates in a Triton kernel (FP16
   products, FP32 accumulation), matrix products only, so no host synchronization or library call breaks a CUDA graph.
 - **One scale per row**: each score is one block-scaled NVFP4 product over all 128 channels (two k64 parts); the row scale is a constant
-  unit, which removes the per-row dequantization from the inner loop. This fallback keeps values in FP8. The dense hybrid instead uses Sol-Exp and FP4 probability/value products.
+  unit, which removes the per-row dequantization from the inner loop. This fallback keeps values in FP8. The dense FP4 kernel instead uses Sol-Exp and FP4 probability/value products.
 
 ### Wide heads (256 channels)
 
@@ -249,7 +247,7 @@ score channels wherever it would not.
 
 ## License and attribution
 
-SageGP is licensed under the Apache License 2.0 (see [LICENSE](LICENSE) and [NOTICE](NOTICE)). It is based on SageAttention by the
+The [Sage3 GP notice](sagegp/sm120/sage3/NOTICE.md) covers the NVIDIA Sana contributions and WanGP additions to dense FP4 attention. The latter use the [WanGP Community License 2.0](sagegp/sm120/sage3/LICENSE.txt). The rest of SageGP is licensed under the Apache License 2.0 (see [LICENSE](LICENSE) and [NOTICE](NOTICE)). It is based on SageAttention by the
 SageAttention team; please cite their papers ([README_SageAttention.md](README_SageAttention.md)) when you use it in research.
 
 The optimizations SageGP adds on top of SageAttention (the RTX 50xx kernels and their build scripts in `csrc/sm120`, the packing,

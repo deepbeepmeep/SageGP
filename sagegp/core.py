@@ -4,7 +4,7 @@
 sageattn(..., precision="precise")   SageAttention 2 accuracy (INT8 scores, FP8 values). On GeForce Blackwell the SageGP kernel.
 sageattn(..., precision="adaptive")  GeForce Blackwell: each head keeps the score and value widths its activations need within an
                                      error budget (part of the scores in NVFP4). Elsewhere: precise.
-sageattn_fast(...)                   GeForce Blackwell: dense NVFP4 scores and, with SparseGP, FP4 probabilities and values.
+sageattn_fast(...)                   GeForce Blackwell: dense NVFP4 scores and FP4 probabilities and values.
                                      Calls it cannot serve run adaptive, then precise.
 sageattn3_blackwell(...)             sageattn_fast with SageAttention 3's signature (HND tensors).
 
@@ -36,11 +36,11 @@ def _sm120_mode(q, k, v, tensor_layout, is_causal, sm_scale, return_lse, mode, c
         if tensor_layout == "HND":
             q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
         if batch == 1:
-            hybrid = _fast.can_use_hybrid(q, k, v, conditioning)
+            dense_fp4 = _fast.can_use_dense_fp4(q, k, v, conditioning)
         else:
-            hybrid = all(x.is_contiguous() for x in (q, k, v)) and _fast.can_use_hybrid(q[:1], k[:1], v[:1], conditioning)
-        if hybrid:
-            return "hybrid"
+            dense_fp4 = all(x.is_contiguous() for x in (q, k, v)) and _fast.can_use_dense_fp4(q[:1], k[:1], v[:1], conditioning)
+        if dense_fp4:
+            return "dense_fp4"
     if dim == 256:
         return "wide" if mode != "precise" and _wide.eligible(1, tokens, tokens, heads, heads, dim, q.dtype) else None
     if mode == "fast" and _fast.eligible(q.device, q.dtype, 1, tokens, tokens, heads, heads, dim):
@@ -51,20 +51,20 @@ def _sm120_mode(q, k, v, tensor_layout, is_causal, sm_scale, return_lse, mode, c
 
 
 def _sm120_attention(q, k, v, tensor_layout, kernel, conditioning=None):
-    if kernel == "hybrid" and tensor_layout == "HND":
+    if kernel == "dense_fp4" and tensor_layout == "HND":
         # A view of NHD storage can use the native path without materializing any projections.
         return _sm120_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2),
                                 "NHD", kernel, conditioning).transpose(1, 2)
-    if kernel == "hybrid" and q.size(0) == 1:
-        return _fast._run_hybrid(q, k, v, None, conditioning)
+    if kernel == "dense_fp4" and q.size(0) == 1:
+        return _fast._run_dense_fp4(q, k, v, None, conditioning)
     nhd = (lambda x: x) if tensor_layout == "NHD" else (lambda x: x.transpose(1, 2))
     out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
     view = nhd(out)
     q, k, v = nhd(q), nhd(k), nhd(v)
     for i in range(q.size(0)):
         inputs = [q[i:i + 1], k[i:i + 1], v[i:i + 1]]
-        if kernel == "hybrid":
-            _fast._run_hybrid(*inputs, view[i:i + 1], conditioning)
+        if kernel == "dense_fp4":
+            _fast._run_dense_fp4(*inputs, view[i:i + 1], conditioning)
         elif kernel == "wide":
             view[i:i + 1].copy_(_wide.attention_owned(inputs, recycle_q=False))
         elif kernel == "fast":
@@ -106,7 +106,7 @@ def sageattn(q, k, v, tensor_layout="HND", is_causal=False, sm_scale=None, retur
 
 def sageattn_fast(q, k, v, tensor_layout="HND", is_causal=False, sm_scale=None, return_lse=False, *,
                   valid_lengths=None, padding_mode=None, conditioning=None, **kwargs):
-    """Sage3 GP. Contiguous NHD self-attention uses the dense hybrid when available.
+    """Sage3 GP. Contiguous NHD self-attention uses the dense FP4 kernel when available.
 
     Optional conditioning=(layout, rows) identifies a joint prefix, short prefix, suffix,
     wide-head prefix, or unconditioned image/video sequence. All keys participate.

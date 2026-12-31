@@ -6,5 +6,7 @@ recursive-include sageattention *.py
 recursive-include csrc *.h *.hpp *.cuh *.cu *.cpp *.py *.txt
 recursive-include sageattention/triton *.py
 recursive-include sagegp *.py *.cubin *.fatbin shared.json
+include csrc/sm120/sage3/NOTICE.md
+include sagegp/sm120/sage3/NOTICE.md sagegp/sm120/sage3/LICENSE.txt
 global-exclude __pycache__
 global-exclude *.py[cod]
