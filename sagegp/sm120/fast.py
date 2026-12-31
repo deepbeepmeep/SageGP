@@ -1,5 +1,8 @@
 # Copyright 2026 DeepBeepMeep. Licensed under Apache-2.0 (see LICENSE).
-"""Dense SM120 attention with every score channel in NVFP4 and FP8 values (Sage2 quality "fast").
+"""Dense SM120 attention with NVFP4 scores (Sage3 GP).
+
+The direct path uses SparseGP's dense FP4 probability/value kernel when available.
+The staged and strided fallback keeps FP8 values.
 
 The scores run on the block-scaled NVFP4 tensor cores (twice the INT8 rate) for every head, so the speed does not depend on
 how compressible the activations are. Packing keeps their error well below SageAttention 3's: Q and centred K are rotated by
@@ -196,7 +199,60 @@ def staged_attention(out, packed, settings, mask=None):
     return dense._staged_attention(out, packed, settings, mask, kernels=(_kernel(out.device),), split_kernels=(_split_kernel(out.device),))
 
 
-def attention_owned(inputs, *, recycle_q, out=None):
+@lru_cache(None)
+def _hybrid(device):
+    try:
+        from sparsegp.hybrid import kernels
+        from sparsegp.hybrid.attention import run
+    except ImportError:
+        return None
+    native = kernels(device)
+    return (native, run) if native is not None else None
+
+
+def hybrid_supported(device, dtype, batch, queries, keys, heads, kv_heads, dim, conditioning=None):
+    """Geometry check before projection. A conditioning span changes calibration, never masking."""
+    layout, rows = conditioning if conditioning is not None else ("image", 0)
+    if dim == 256:
+        if layout != "wide" or not 0 < rows <= 64:
+            return False
+    elif dim != 128 or not (
+        (layout in ("image", "video") and rows == 0)
+        or (layout == "joint" and 0 < rows <= 512)
+        or (layout == "prefix" and 0 < rows <= 64)
+        or (layout == "suffix" and 0 < rows <= 128)
+    ):
+        return False
+    factor = dim // 128
+    return (eligible(device, dtype, batch, queries, keys, heads * factor, kv_heads * factor, 128)
+            and _hybrid(device) is not None)
+
+
+def can_use_hybrid(q, k, v, conditioning=None, out=None):
+    return (q.shape == k.shape == v.shape and q.dtype == k.dtype == v.dtype and q.device == k.device == v.device
+            and hybrid_supported(q.device, q.dtype, *q.shape[:2], k.size(1), q.size(2), k.size(2), q.size(3), conditioning)
+            and all(x.is_contiguous() and x.data_ptr() % 16 == 0 for x in (q, k, v))
+            and (out is None or (out.is_contiguous() and out.data_ptr() % 16 == 0)))
+
+
+def _run_hybrid(q, k, v, out, conditioning):
+    native, run = _hybrid(q.device)
+    layout, rows = conditioning if conditioning is not None else ("image", 0)
+    return run(native, q, k, v, out, layout, rows, _signs(q.device), _rotation(q.device))
+
+
+def attention_owned(inputs, *, recycle_q, out=None, conditioning=None):
+    q, k, v = inputs
+    if can_use_hybrid(q, k, v, conditioning, out):
+        inputs.clear()
+        if (out is None and recycle_q and dense._recyclable_query(q)
+                and not any(torch._C._overlaps(q, x) for x in (k, v))):
+            out = q
+        return _run_hybrid(q, k, v, out, conditioning)
+    return _legacy_attention_owned(inputs, recycle_q=recycle_q, out=out)
+
+
+def _legacy_attention_owned(inputs, *, recycle_q, out=None):
     q, k, v = inputs
     inputs.clear()
     state = settings(recycle_q and dense._recyclable_query(q))

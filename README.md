@@ -19,12 +19,31 @@ without writing any code, [try WanGP](https://github.com/deepbeepmeep/Wan2GP).
 |------|------|--------------|
 | `sageattn(..., precision="precise")` (default) | all | SageAttention 2: INT8 scores, FP8 values. On RTX 50xx, SageGP's INT8 kernel in a faster schedule (about 8 % faster on long sequences) at about SageAttention 2's error. |
 | `sageattn(..., precision="adaptive")` | RTX 50xx | Each head keeps the score and value widths its current activations need within an error budget: part of the scores in NVFP4, part of the values dropped when they carry nothing. The speed depends on the content. |
-| `sageattn_fast(...)` / `sageattn3_blackwell(...)` | RTX 50xx | Every score in NVFP4 (the FP4 tensor cores run twice the INT8 rate), values in FP8: SageAttention 3's speed on every head, with error-feedback packing that keeps the error at 50 to 70 % of SageAttention 3's. |
+| `sageattn_fast(...)` / `sageattn3_blackwell(...)` | RTX 50xx | Sage3 GP uses error-feedback NVFP4 scores. The dense hybrid uses Sol-Exp and FP4 probability/value products. The previous Fast kernel with FP8 values remains available for other layouts. |
 
 Calls the RTX 50xx kernels do not serve run SageAttention 2, so every function accepts any call `sageattention.sageattn` accepts. Fast
 hands the calls it cannot serve to Adaptive, then to Precise.
 
+### Dense Sage3 GP
+
+Install [SparseGP 1.2.3](https://github.com/deepbeepmeep/SparseGP/releases/tag/v1.2.3) or newer for `sparsegp.hybrid`.
+For contiguous BF16 NHD self-attention over 8192 tokens with 128 channels per head,
+`sageattn_fast(q, k, v, tensor_layout="NHD")` selects the dense hybrid automatically.
+Use `kernel_for(q, k, v, tensor_layout="NHD", precision="fast")` to check for `"hybrid"`.
+HND views backed by contiguous NHD storage work too. Head-major inputs retain
+the strided fallback to avoid layout copies. The same optional `conditioning=(layout, rows)`
+argument works for both calls.
+Use `("video", 0)` or `("image", 0)` for a single stream, `("joint", n)` for
+a joint video prefix of 1–512 tokens, `("prefix", n)` for a short prefix of
+1–64 tokens, `("suffix", n)` for up to 128 trailing text tokens and
+`("wide", n)` for 256-channel heads with 1–64 prefix tokens. The span guides
+quantization and correction. The call stays dense. Masks and cached unequal-length
+queries require a different attention path. Without the matching native images,
+Fast retains its previous implementation.
+
 ### Measured
+
+The Fast column below describes the earlier FP8-value kernel.
 
 Error against an FP32 reference (relative RMS) and time per call relative to SageAttention 2, on real self-attention inputs captured
 from video generations, on a GeForce RTX 50-series GPU:
@@ -38,18 +57,20 @@ from video generations, on a GeForce RTX 50-series GPU:
 ## Installation
 
 SageGP contains the `sageattention` package (SageAttention 2.2 and its CUDA kernels) and the `sagegp` package. It replaces SageAttention:
-uninstall `sageattention` first.
+uninstall `sageattention` first. The last command adds the dense Sage3 GP kernels for both platforms.
 
 ```
 pip uninstall -y sageattention
 # Windows
-pip install https://github.com/deepbeepmeep/SageGP/releases/download/v1.0.7/sagegp-1.0.7+cu130torch2.10.0andhigher-cp310-abi3-win_amd64.whl
+pip install https://github.com/deepbeepmeep/SageGP/releases/download/v1.0.8/sagegp-1.0.8+cu130torch2.10.0andhigher-cp310-abi3-win_amd64.whl
 # Linux (glibc 2.28 or newer)
-pip install https://github.com/deepbeepmeep/SageGP/releases/download/v1.0.7/sagegp-1.0.7+cu130torch2.10.0andhigher-cp310-abi3-linux_x86_64.whl
+pip install https://github.com/deepbeepmeep/SageGP/releases/download/v1.0.8/sagegp-1.0.8+cu130torch2.10.0andhigher-cp310-abi3-linux_x86_64.whl
+# Both platforms
+pip install https://github.com/deepbeepmeep/SparseGP/releases/download/v1.2.3/sparsegp-1.2.3-py3-none-any.whl
 ```
 
 The wheels work with any Python from 3.10 and PyTorch 2.10 or newer built for CUDA 13 (PyTorch's stable ABI), on GPUs from the RTX 30
-series (Ampere: 8.0, 8.6; Ada: 8.9; Hopper: 9.0; Blackwell: 10.0, 10.3, 12.0, 12.1).
+series (Ampere: 8.0, 8.6; Ada: 8.9; Hopper: 9.0; Blackwell: 10.0, 12.0, 12.1).
 
 To build from source (CUDA toolkit 12.8 or newer, PyTorch installed):
 
@@ -168,7 +189,7 @@ and Adaptive (every routed variant, the TMA ones included; `sagegp.sm120.dense.S
 
 ## How it works
 
-All the RTX 50xx kernels share one CUDA kernel family, built from SageAttention 2.2's SM89 attention template (`csrc/sm120`): INT8 /
+The Precise, Adaptive and FP8-value Fast kernels share one CUDA kernel family, built from SageAttention 2.2's SM89 attention template (`csrc/sm120`): INT8 /
 NVFP4 Q.K on the tensor cores, an FP32 online softmax, FP8 (E4M3) P.V with SageAttention's two-level accumulation, per-channel value
 scales applied in the epilogue. They are compiled once for `sm_120a` and shipped as cubins that PyTorch loads at run time, so installing
 SageGP needs no compiler. The packing kernels around them are Triton kernels (`sagegp/sm120`). Every launch runs on PyTorch's current
@@ -218,7 +239,7 @@ SageGP keeps the same speed and packs Q and K so that the score error is 50 to 7
 - **Graph-safe linear algebra**: the spread matrices are computed with Newton-Schulz inverses and Schur downdates in a Triton kernel (FP16
   products, FP32 accumulation), matrix products only, so no host synchronization or library call breaks a CUDA graph.
 - **One scale per row**: each score is one block-scaled NVFP4 product over all 128 channels (two k64 parts); the row scale is a constant
-  unit, which removes the per-row dequantization from the inner loop. Values stay in FP8 as in SageAttention 2.
+  unit, which removes the per-row dequantization from the inner loop. This fallback keeps values in FP8. The dense hybrid instead uses Sol-Exp and FP4 probability/value products.
 
 ### Wide heads (256 channels)
 

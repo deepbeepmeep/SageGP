@@ -4,7 +4,7 @@
 sageattn(..., precision="precise")   SageAttention 2 accuracy (INT8 scores, FP8 values). On GeForce Blackwell the SageGP kernel.
 sageattn(..., precision="adaptive")  GeForce Blackwell: each head keeps the score and value widths its activations need within an
                                      error budget (part of the scores in NVFP4). Elsewhere: precise.
-sageattn_fast(...)                   GeForce Blackwell: every score in NVFP4 (SageAttention 3 speed, a fraction of its error).
+sageattn_fast(...)                   GeForce Blackwell: dense NVFP4 scores and, with SparseGP, FP4 probabilities and values.
                                      Calls it cannot serve run adaptive, then precise.
 sageattn3_blackwell(...)             sageattn_fast with SageAttention 3's signature (HND tensors).
 
@@ -23,7 +23,7 @@ except ImportError:  # a Triton without the features of the SM120 packers
 PRECISIONS = ("precise", "adaptive", "fast")
 
 
-def _sm120_mode(q, k, v, tensor_layout, is_causal, sm_scale, return_lse, mode):
+def _sm120_mode(q, k, v, tensor_layout, is_causal, sm_scale, return_lse, mode, conditioning=None):
     """The SM120 kernel that serves this call in this mode ("precise", "adaptive" or "fast"), else None."""
     if (_dense is None or is_causal or return_lse or tensor_layout not in ("HND", "NHD") or q.ndim != 4
             or not (q.shape == k.shape == v.shape) or not (q.dtype == k.dtype == v.dtype == torch.bfloat16)
@@ -32,6 +32,15 @@ def _sm120_mode(q, k, v, tensor_layout, is_causal, sm_scale, return_lse, mode):
     batch, heads, tokens, dim = q.shape if tensor_layout == "HND" else (q.size(0), q.size(2), q.size(1), q.size(3))
     if sm_scale is not None and sm_scale != dim ** -0.5:
         return None
+    if mode == "fast" and batch > 0:
+        if tensor_layout == "HND":
+            q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+        if batch == 1:
+            hybrid = _fast.can_use_hybrid(q, k, v, conditioning)
+        else:
+            hybrid = all(x.is_contiguous() for x in (q, k, v)) and _fast.can_use_hybrid(q[:1], k[:1], v[:1], conditioning)
+        if hybrid:
+            return "hybrid"
     if dim == 256:
         return "wide" if mode != "precise" and _wide.eligible(1, tokens, tokens, heads, heads, dim, q.dtype) else None
     if mode == "fast" and _fast.eligible(q.device, q.dtype, 1, tokens, tokens, heads, heads, dim):
@@ -41,17 +50,25 @@ def _sm120_mode(q, k, v, tensor_layout, is_causal, sm_scale, return_lse, mode):
     return "precise" if _dense.eligible(1, tokens, tokens, heads, heads, dim, q.dtype) else None
 
 
-def _sm120_attention(q, k, v, tensor_layout, kernel):
+def _sm120_attention(q, k, v, tensor_layout, kernel, conditioning=None):
+    if kernel == "hybrid" and tensor_layout == "HND":
+        # A view of NHD storage can use the native path without materializing any projections.
+        return _sm120_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2),
+                                "NHD", kernel, conditioning).transpose(1, 2)
+    if kernel == "hybrid" and q.size(0) == 1:
+        return _fast._run_hybrid(q, k, v, None, conditioning)
     nhd = (lambda x: x) if tensor_layout == "NHD" else (lambda x: x.transpose(1, 2))
     out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
     view = nhd(out)
     q, k, v = nhd(q), nhd(k), nhd(v)
     for i in range(q.size(0)):
         inputs = [q[i:i + 1], k[i:i + 1], v[i:i + 1]]
-        if kernel == "wide":
+        if kernel == "hybrid":
+            _fast._run_hybrid(*inputs, view[i:i + 1], conditioning)
+        elif kernel == "wide":
             view[i:i + 1].copy_(_wide.attention_owned(inputs, recycle_q=False))
         elif kernel == "fast":
-            _fast.attention_owned(inputs, recycle_q=False, out=view[i:i + 1])
+            _fast._legacy_attention_owned(inputs, recycle_q=False, out=view[i:i + 1])
         elif kernel == "adaptive":
             _routed.attention_owned(inputs, recycle_q=False, out=view[i:i + 1])
         else:
@@ -59,16 +76,19 @@ def _sm120_attention(q, k, v, tensor_layout, kernel):
     return out
 
 
-def _attention(q, k, v, tensor_layout, is_causal, sm_scale, return_lse, mode, valid_lengths=None, padding_mode=None, **kwargs):
+def _attention(q, k, v, tensor_layout, is_causal, sm_scale, return_lse, mode, valid_lengths=None, padding_mode=None,
+               conditioning=None, **kwargs):
     if valid_lengths is not None or padding_mode is not None:
         from . import padding
         if kwargs.get('attn_mask') is not None or kwargs.keys() - {'attn_mask'}:
             raise ValueError('Padding cannot be combined with a mask or extra attention options')
         kind = padding.kernel_for(q, k, v, tensor_layout, valid_lengths, padding_mode, is_causal, sm_scale, return_lse)
         return padding.attention(q, k, v, tensor_layout, valid_lengths, padding_mode, kind)
-    kernel = _sm120_mode(q, k, v, tensor_layout, is_causal, sm_scale, return_lse, mode)
+    if mode == "fast" and kwargs.get("attn_mask") is not None:
+        raise ValueError("sageattn_fast does not take a mask")
+    kernel = _sm120_mode(q, k, v, tensor_layout, is_causal, sm_scale, return_lse, mode, conditioning)
     if kernel is not None:
-        return _sm120_attention(q, k, v, tensor_layout, kernel)
+        return _sm120_attention(q, k, v, tensor_layout, kernel, conditioning)
     from sageattention import sageattn as _sage2
     return _sage2(q, k, v, tensor_layout=tensor_layout, is_causal=is_causal, sm_scale=sm_scale, return_lse=return_lse, **kwargs)
 
@@ -85,10 +105,14 @@ def sageattn(q, k, v, tensor_layout="HND", is_causal=False, sm_scale=None, retur
 
 
 def sageattn_fast(q, k, v, tensor_layout="HND", is_causal=False, sm_scale=None, return_lse=False, *,
-                  valid_lengths=None, padding_mode=None, **kwargs):
-    """Every score in NVFP4 on GeForce Blackwell; the calls it cannot serve run adaptive, then precise."""
+                  valid_lengths=None, padding_mode=None, conditioning=None, **kwargs):
+    """Sage3 GP. Contiguous NHD self-attention uses the dense hybrid when available.
+
+    Optional conditioning=(layout, rows) identifies a joint prefix, short prefix, suffix,
+    wide-head prefix, or unconditioned image/video sequence. All keys participate.
+    """
     return _attention(q, k, v, tensor_layout, is_causal, sm_scale, return_lse, "fast",
-                      valid_lengths, padding_mode, **kwargs)
+                      valid_lengths, padding_mode, conditioning, **kwargs)
 
 
 def sageattn3_blackwell(q, k, v, attn_mask=None, is_causal=False, per_block_mean=True, **kwargs):
@@ -96,13 +120,14 @@ def sageattn3_blackwell(q, k, v, attn_mask=None, is_causal=False, per_block_mean
     if attn_mask is not None:
         raise ValueError("sageattn3_blackwell does not take a mask")
     return sageattn_fast(q, k, v, tensor_layout="HND", is_causal=is_causal,
-                         valid_lengths=kwargs.get('valid_lengths'), padding_mode=kwargs.get('padding_mode'))
+                         valid_lengths=kwargs.get('valid_lengths'), padding_mode=kwargs.get('padding_mode'),
+                         conditioning=kwargs.get('conditioning'))
 
 
 def kernel_for(q, k, v, tensor_layout="HND", is_causal=False, sm_scale=None, return_lse=False, precision="precise", *,
-               valid_lengths=None, padding_mode=None):
+               valid_lengths=None, padding_mode=None, conditioning=None):
     """Report the SM120 kernel, padding_fp8, padding_triton or sageattention for this call."""
     if valid_lengths is not None or padding_mode is not None:
         from . import padding
         return padding.kernel_for(q, k, v, tensor_layout, valid_lengths, padding_mode, is_causal, sm_scale, return_lse)
-    return _sm120_mode(q, k, v, tensor_layout, is_causal, sm_scale, return_lse, precision) or "sageattention"
+    return _sm120_mode(q, k, v, tensor_layout, is_causal, sm_scale, return_lse, precision, conditioning) or "sageattention"
