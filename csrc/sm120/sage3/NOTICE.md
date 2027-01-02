@@ -5,6 +5,8 @@ supplies the unmodified `mma.cuh`, `fragments.cuh` and `packing.cuh` headers.
 The other CUDA files adapt the upstream SM120 kernels for dense traversal, FP4
 packing, calibrated Sol-Exp and conditioning correction. Upstream code is
 licensed under Apache-2.0, reproduced in the SageGP distribution's LICENSE.
+DeepBeepMeep's 2027 grouped kernel adds shared K/V heads, disjoint query
+ranges, and a separate softmax mass for zero-valued attention sinks.
 
 The error-feedback solver in `prepare.py` is adapted from SageGP (Apache-2.0).
 WanGP's calibration and packing contributions are covered by the accompanying

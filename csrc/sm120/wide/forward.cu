@@ -10,7 +10,13 @@ __device__ __forceinline__ void run(int8_t *q, int8_t *k, half *v, nv_bfloat16 *
   qk_int_sv_f16_attn_kernel<64, 64, 16, 64, d, DataType::kInt8, QuantGranularity::kPerWarp,
                             QuantGranularity::kPerWarp, float, true, nv_bfloat16, ComputeUnit::kTensorCore,
                             MaskMode::kNone, false, false, compact>(
-      q, k, v, out, nullptr, qs, ks, reinterpret_cast<nv_bfloat16 *>(vs), n, n, 1, n * heads * d, d, n * d,
+      q, k, v, out, nullptr, qs, ks, reinterpret_cast<nv_bfloat16 *>(vs), n, n, 1,
+#ifdef WGP_OWNED_QUERY
+      // The first half of each NHD output row holds its own packed query.
+      n * heads * d * 2, heads * d * 2, d * 2,
+#else
+      n * heads * d, d, n * d,
+#endif
       n * heads * d, d, n * d, n * heads * d, d, n * d, n * heads * d, heads * d, d, 0.0625f);
 }
 

@@ -62,9 +62,9 @@ uninstall `sageattention` first.
 ```
 pip uninstall -y sageattention
 # Windows
-pip install https://github.com/deepbeepmeep/SageGP/releases/download/v1.0.9/sagegp-1.0.9+cu130torch2.10.0andhigher-cp310-abi3-win_amd64.whl
+pip install https://github.com/deepbeepmeep/SageGP/releases/download/v1.0.10/sagegp-1.0.10+cu130torch2.10.0andhigher-cp310-abi3-win_amd64.whl
 # Linux (glibc 2.28 or newer)
-pip install https://github.com/deepbeepmeep/SageGP/releases/download/v1.0.9/sagegp-1.0.9+cu130torch2.10.0andhigher-cp310-abi3-linux_x86_64.whl
+pip install https://github.com/deepbeepmeep/SageGP/releases/download/v1.0.10/sagegp-1.0.10+cu130torch2.10.0andhigher-cp310-abi3-linux_x86_64.whl
 ```
 
 The wheels work with any Python from 3.10 and PyTorch 2.10 or newer built for CUDA 13 (PyTorch's stable ABI), on GPUs from the RTX 30
@@ -162,6 +162,27 @@ using Triton 3.6. The build checks that Triton emitted the native FP8 instructio
 - 128 channels per head (256 for Adaptive and Fast); Adaptive and Fast from 8,193 tokens, Precise from 2,048.
 
 Other calls run SageAttention 2.
+
+### Layout selection in the source build
+
+The shared selector in `sagegp.routes` uses head width and grouping, mask or padding semantics,
+conditioning order, precision, and the number of thread blocks that fit on the device. It needs no
+per-resolution profile. Benchmark reports under `sagegp_layout_reports` are offline diagnostics.
+The selector reads no live CUDA scalar. Sinks, valid lengths and channel decisions remain on the device.
+
+* The grouped FP4 paths use 64, 128 or 192 query rows per block. The 128-row grid requires a single
+  diagonal band. Full waves of 192-row blocks can use a separate 64-row final wave. An active sink
+  pilot keeps its own launch topology. For long sequences with mixed sink strengths, the pilot
+  also estimates the retry cost per query head. Heads can share a grid while accumulating either
+  the full denominator or a lower bound. If that bound cannot certify all BF16 output bits,
+  the affected rows replay with the full sum. All counters reset on each CUDA graph replay.
+* In Fast mode, `kernel_for` may report `balanced` for direct rectangular 128-channel attention
+  on GeForce Blackwell or `wide_owned` for 256-channel heads. The latter packs Q alongside K for 144-channel mixed scores
+  and into the output for full 256-channel scores. Both preserve the original arithmetic. On CC 8.x and 9.0,
+  `ranked` uses INT8 score tiles and FP16 values for eligible 256-channel inputs.
+* WanGP uses the same policy for its staged Sage2 calls. The per-block and per-thread packers
+  retain the backend's scale layout. The grouped correction consumes a base-2 LSE and uses
+  natural logs for the sink mass. The native FP4 kernels require SM120a or SM121a.
 
 ### CUDA graphs
 

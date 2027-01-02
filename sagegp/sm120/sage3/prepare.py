@@ -43,7 +43,12 @@ def _fast_spread(M, OUT, DAMP: tl.constexpr, STEPS: tl.constexpr, LOCAL: tl.cons
 
 
 @triton.jit
-def _gather(Q,K,OUT,P,N,H:tl.constexpr,S:tl.constexpr,PRE:tl.constexpr,QP:tl.constexpr):
+def _gather(Q,K,OUT,P,N,H:tl.constexpr,S:tl.constexpr,PRE:tl.constexpr,QP:tl.constexpr,
+            LIVE=None, PREFIX=None, KP=None, DYNAMIC_PREFIX:tl.constexpr=False):
+    if DYNAMIC_PREFIX:
+        P=tl.maximum(1,P+tl.minimum(N,tl.load(LIVE))-N)
+    if LIVE is not None:
+        N=tl.maximum(P+1,tl.minimum(N,tl.load(LIVE)))
     idx=tl.program_id(0)*32+tl.arange(0,32)
     head=tl.program_id(1)
     # Integer nearest-neighbour with endpoints included in each segment.
@@ -55,12 +60,25 @@ def _gather(Q,K,OUT,P,N,H:tl.constexpr,S:tl.constexpr,PRE:tl.constexpr,QP:tl.con
         tok=tl.where(idx<PRE,i,j)
     offset=(tok[:,None]*H+head)*128+tl.arange(0,128)[None,:]
     dst=(head*S+idx[:,None])*128+tl.arange(0,128)[None,:]
-    k=tl.load(K+offset)
+    if KP is not None:
+        d=tl.arange(0,128)[None,:]
+        kp=tl.load(KP+offset,tok[:,None]<P,other=0.)
+        kb=tl.load(K+((tok[:,None]-P)*H+head)*128+d,tok[:,None]>=P,other=0.)
+        k=tl.where(tok[:,None]<P,kp,kb)
+    else:
+        k=tl.load(K+offset)
     if QP!=PRE:
         qi=(idx*(P-1)+(QP-1)//2)//(QP-1)
         qj=P+((idx-QP)*(N-P-1)+(S-QP-1)//2)//(S-QP-1)
         row=tl.where(idx<QP,qi,qj)
-        q=tl.load(Q+(row[:,None]*H+head)*128+tl.arange(0,128)[None,:])
+        if PREFIX is not None:
+            # Rectangular body queries retain the original prefix statistics.
+            d=tl.arange(0,128)[None,:]
+            qp=tl.load(PREFIX+(row[:,None]*H+head)*128+d,row[:,None]<P,other=0.)
+            qb=tl.load(Q+((row[:,None]-P)*H+head)*128+d,row[:,None]>=P,other=0.)
+            q=tl.where(row[:,None]<P,qp,qb)
+        else:
+            q=tl.load(Q+(row[:,None]*H+head)*128+tl.arange(0,128)[None,:])
     else:
         q=tl.load(Q+offset)
     tl.store(OUT+dst,k)
@@ -120,14 +138,17 @@ def _gram(X,Y,U,H:tl.constexpr,S:tl.constexpr):
         tl.store(U+head*128+i,sums/S)
 
 
-def moments(q,k,p,buf,signs,rot,pre=160,count=1024,power=1.,damp=.02,it=14,local=10,gram=False,qp=None,workspace=None):
-    n,h=q.shape[1:3]
+def moments(q,k,p,buf,signs,rot,pre=160,count=1024,power=1.,damp=.02,it=14,local=10,gram=False,qp=None,workspace=None,
+            live=None,prefix_query=None,prefix_key=None,dynamic_prefix=False):
+    n,h=k.shape[1:3]
+    if prefix_key is not None:
+        n+=p
     assert 0<=p<n and 1<pre<count-1 and count%32==0
     if p==0:pre=0
     size=2*h*count*128
     assert buf.numel()>=size*2
     rows=buf.view(-1)[:2*size].view(torch.bfloat16).view(2*h,count,128)
-    _gather[(count//32,h)](q,k,rows,p,n,h,count,pre,pre if qp is None else qp,num_warps=4)
+    _gather[(count//32,h)](q,k,rows,p,n,h,count,pre,pre if qp is None else qp,live,prefix_query,prefix_key,dynamic_prefix,num_warps=4)
     if gram:
         if workspace is None:
             raw=torch.empty((2*h,128,128),device=q.device,dtype=torch.float32)
@@ -158,14 +179,29 @@ def moments(q,k,p,buf,signs,rot,pre=160,count=1024,power=1.,damp=.02,it=14,local
 
 
 @triton.jit
-def _center(V,Y,P,N,H:tl.constexpr,LENGTH:tl.constexpr,FRACTION:tl.constexpr):
+def _center(V,Y,P,N,H:tl.constexpr,LENGTH:tl.constexpr,FRACTION:tl.constexpr,LIVE=None,REPEAT=None,
+            DYNAMIC_PREFIX:tl.constexpr=False, CTA_ROWS:tl.constexpr=0):
+    if DYNAMIC_PREFIX:
+        P=tl.maximum(1,P+tl.minimum(N,tl.load(LIVE))-N)
+    if LIVE is not None:
+        N=tl.maximum(P+1,tl.minimum(N,tl.load(LIVE)))
     h=tl.program_id(0)
     d=tl.program_id(1)*16+tl.arange(0,16)
     j=tl.arange(0,LENGTH)
     row=P+((N-P-1)*j+(LENGTH-1)//2)//(LENGTH-1)
-    x=tl.load(V+(row[:,None]*H+h)*128+d[None,:]).to(tl.float32)
+    if REPEAT is not None:
+        row=tl.minimum(row,tl.load(REPEAT))
+    if LIVE is not None:
+        x=tl.load(V+(row[:,None]*H+h)*128+d[None,:],tl.load(LIVE)>P,other=0.).to(tl.float32)
+    else:
+        x=tl.load(V+(row[:,None]*H+h)*128+d[None,:]).to(tl.float32)
     y=tl.sum(x,axis=0)*(FRACTION/LENGTH)
-    tl.store(Y+h*128+d,y)
+    if CTA_ROWS:
+        # Seed the per-CTA scratch in its own output rows, in the same pass.
+        for r in range(0,N,CTA_ROWS):
+            tl.store(Y+(r*H+h)*128+d,y)
+    else:
+        tl.store(Y+h*128+d,y)
 
 
 @triton.jit
@@ -202,7 +238,7 @@ def local(q,k,v,out,tiles,shape):
 
 @triton.jit
 def _grouped(Q,K,Y,N,H:tl.constexpr,PITCH,LO:tl.constexpr,HI:tl.constexpr,
-             S:tl.constexpr,C:tl.constexpr,POWER:tl.constexpr,R:tl.constexpr):
+             S:tl.constexpr,C:tl.constexpr,POWER:tl.constexpr,R:tl.constexpr,CTA_ROWS:tl.constexpr=0):
     head=tl.program_id(0)
     row=tl.arange(0,128)*(N//128)
     col=tl.arange(0,128)
@@ -220,10 +256,22 @@ def _grouped(Q,K,Y,N,H:tl.constexpr,PITCH,LO:tl.constexpr,HI:tl.constexpr,
     sharp=tl.maximum(0.,tl.minimum(1.,(sigma-1.6)*1.25))
     g=f if POWER==1 else f*f
     addr=Y+(head+1)*PITCH-4
-    tl.store(addr,1.)
-    tl.store(addr+1,S+(2.-S)*f+R*sharp)
-    tl.store(addr+2,C+(7.2-C)*g+1.5*R*sharp)
-    tl.store(addr+3,sigma)
+    slope=S+(2.-S)*f+R*sharp
+    center=C+(7.2-C)*g+1.5*R*sharp
+    if CTA_ROWS:
+        for i in range(0,tl.cdiv(N,CTA_ROWS),64):
+            r=i+tl.arange(0,64)
+            dst=addr+r*CTA_ROWS*H*PITCH
+            mask=r*CTA_ROWS+1<N
+            tl.store(dst,1.,mask)
+            tl.store(dst+1,slope,mask)
+            tl.store(dst+2,center,mask)
+            tl.store(dst+3,sigma,mask)
+    else:
+        tl.store(addr,1.)
+        tl.store(addr+1,slope)
+        tl.store(addr+2,center)
+        tl.store(addr+3,sigma)
 
 
 @triton.jit
@@ -283,3 +331,37 @@ def _wide(Q,K,Y,N,H:tl.constexpr,PITCH,LO:tl.constexpr,HI:tl.constexpr,
     tl.store(addr+1,S+(2.-S)*f)
     tl.store(addr+2,C+(7.2-C)*f)
     tl.store(addr+3,sigma)
+
+
+@triton.jit
+def _repeated(Q, K, V, Live, Out, rows, keys, heads, ratio, pitch,
+              M: tl.constexpr, N: tl.constexpr):
+    # All identical rows contribute one log multiplicity. Accumulate in
+    # FP32, including the repeated row. The length stays on the device.
+    h = tl.program_id(1)
+    i = tl.program_id(0) * M + tl.arange(0, M)
+    j = tl.arange(0, N)
+    d = tl.arange(0, 128)
+    qo = (i[:, None] * heads + h)*128 + d[None, :]
+    q = tl.load(Q + qo, i[:, None] < rows, 0)
+    live = tl.minimum(keys, tl.maximum(0, tl.load(Live)))
+    end = tl.minimum(live + 1, keys)
+    mult = tl.log2(tl.maximum(1, keys - live).to(tl.float32))
+    mx = tl.full([M], -float("inf"), tl.float32)
+    den = tl.full([M], 0., tl.float32)
+    acc = tl.full([M, 128], 0., tl.float32)
+    for start in range(0, end, N):
+        cols = j + start
+        off = cols[:, None] * pitch + (h // ratio)*128 + d[None, :]
+        k = tl.load(K + off, cols[:, None] < end, 0)
+        v = tl.load(V + off, cols[:, None] < end, 0)
+        z = tl.dot(q, tl.trans(k)) * 0.12751743082459868
+        z += tl.where(cols == live, mult, 0.)[None, :]
+        z = tl.where(cols[None, :] < end, z, -float('inf'))
+        hi = tl.maximum(mx, tl.max(z, 1))
+        alpha = tl.exp2(mx - hi)
+        prob = tl.exp2(z - hi[:, None])
+        den = den * alpha + tl.sum(prob, 1)
+        acc = tl.dot(prob.to(tl.bfloat16), v, acc * alpha[:, None])
+        mx = hi
+    tl.store(Out + qo, acc / den[:, None], i[:, None] < rows)

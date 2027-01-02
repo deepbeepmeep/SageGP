@@ -15,12 +15,15 @@ def build(arch, unit):
                    cwd=HERE, check=True)
 
 
+UNITS = ("packing", "dense", "grouped", "length_pack", "layouts", "bucket", "sink", "waves", "parts", "prefix_pack", "repeat", "valid_grouped", "grouped_tail", "direct", "condition")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--arch", choices=("sm_120a", "sm_121a"), default="sm_120a")
     parser.add_argument("units", nargs="*")
     args = parser.parse_args()
-    for unit in args.units or ("packing", "dense"):
-        if unit not in ("packing", "dense"):
+    for unit in args.units or UNITS:
+        if unit not in UNITS:
             parser.error("Unknown translation unit")
         build(args.arch, unit)

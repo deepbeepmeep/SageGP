@@ -56,3 +56,22 @@ def recyclable_query(x):
             and st % 8 == 0 and sh % 8 == 0 and (b == 1 or (sb % 8 == 0 and sb >= span))
             and 2 * max(sb, st, sh, (b - 1) * sb + span) < 2**31
             and ((sh >= d and st >= (h - 1) * sh + d) or (st >= d and sh >= (n - 1) * st + d)))
+
+
+@lru_cache(None)
+def optional_image(device, unit):
+    """Load a native extension only on supported devices with matching images."""
+    if (device.type != "cuda" or torch.cuda.get_device_capability(device) not in ((12, 0), (12, 1))
+            or not hasattr(torch.cuda._utils, "_cuda_load_module")):
+        return None
+    path = cubin(device, unit)
+    if not path.is_file():
+        return None
+    with torch.cuda.device(device):
+        try:
+            return torch.cuda._utils._cuda_load_module(path.read_bytes())
+        except RuntimeError as error:
+            if any(reason in str(error).lower() for reason in
+                   ("no kernel image", "invalid device image", "kernel image is invalid", "unsupported toolchain")):
+                return None
+            raise

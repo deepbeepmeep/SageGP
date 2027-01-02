@@ -235,7 +235,18 @@ def can_use_dense_fp4(q, k, v, conditioning=None, out=None):
 def _run_dense_fp4(q, k, v, out, conditioning):
     native, run = _dense_fp4(q.device)
     layout, rows = conditioning if conditioning is not None else ("image", 0)
-    return run(native, q, k, v, out, layout, rows, _signs(q.device), _rotation(q.device))
+    from .routes import winner
+    tail = winner(q.device, "dense", layout, rows, *q.shape[1:], int(out is q))
+    if tail:
+        from .common import optional_image
+        if optional_image(q.device, "sage3/waves") is None:
+            tail = 0
+    if not tail and winner(q.device, "single", layout, q.size(-1)):
+        from .common import optional_image
+        if optional_image(q.device, "sage3/direct") is not None:
+            from .sage3.direct import dense as single_grid
+            return single_grid(q, k, v, (layout, rows), out=out)
+    return run(native, q, k, v, out, layout, rows, _signs(q.device), _rotation(q.device), tail_tiles=tail)
 
 
 def attention_owned(inputs, *, recycle_q, out=None, conditioning=None):

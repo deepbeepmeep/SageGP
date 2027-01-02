@@ -82,10 +82,11 @@ __device__ __forceinline__ word score4(float a,float b,float c,float d,float sca
     return code;
 }
 
-template<bool Center, int W, bool Stage, int Order, int Method>
+template<bool Center, int W, bool Stage, int Order, int Method, bool Joined=false>
 __device__ __forceinline__ void pack(const BF* __restrict__ x,const float* __restrict__ mean,
                      const float* __restrict__ signs,const uint4* __restrict__ spread,
-                     uint8_t* __restrict__ out,int n,int h,int pitch,float factor,const float* control) {
+                     uint8_t* __restrict__ out,int n,int h,int pitch,float factor,const float* control,
+                     const BF *prefix=nullptr,int p=0) {
     int head=blockIdx.y,lane=threadIdx.x&31,warp=threadIdx.x>>5;
     int tile=blockIdx.x*W+warp;
     if(tile*16 >= (n+63)/64*64) return;
@@ -98,7 +99,11 @@ __device__ __forceinline__ void pack(const BF* __restrict__ x,const float* __res
         int token=tile*16+row; if constexpr(Center) token=position<Order>(token,n,head,control);
         uint4 u=make_uint4(0,0,0,0);
         if(token<n) {
-            u=reinterpret_cast<const uint4*>(x+(size_t(token)*h+head)*128)[col];
+            if constexpr(Joined) {
+                const BF *base = token<p ? prefix : x;
+                int index = token<p ? token : token-p;
+                u=reinterpret_cast<const uint4*>(base+(size_t(index)*h+head)*128)[col];
+            } else u=reinterpret_cast<const uint4*>(x+(size_t(token)*h+head)*128)[col];
             BF *v=reinterpret_cast<BF*>(&u);
 #pragma unroll
             for(int j=0;j<8;j++){
@@ -199,18 +204,20 @@ __device__ __forceinline__ void pack(const BF* __restrict__ x,const float* __res
 constexpr unsigned FULL=0xffffffffu;
 // Each channel is quantized along the token axis. Tail lanes contribute
 // zeros to the pack and the actual population to the unquantized mean.
-template<int Order, int Trials>
+template<int Order, int Trials, bool Joined=false>
 __device__ __forceinline__ void pack_v(
     const BF *__restrict__ x, uint8_t *__restrict__ packed, BF *__restrict__ means,
-    int T, int H, int blocks,int extra,float weight,const float* control) {
+    int T, int H, int blocks,int extra,float weight,const float* control,
+    const BF *prefix=nullptr,int p=0) {
     int blk=blockIdx.x,h=blockIdx.y,t=threadIdx.x;
     __shared__ BF tile[64][128];
 #pragma unroll
     for (int j=0;j<4;j++) {
         int index=t+j*256, r=index>>4, g=index&15;
         int pos=position<Order>(blk*64+r,T,h,control);
-        size_t row=size_t(pos)*H+h;
-        uint4 val = pos<T ? reinterpret_cast<const uint4*>(x+row*128)[g] : make_uint4(0,0,0,0);
+        const BF *base = Joined && pos<p ? prefix : x;
+        size_t row=size_t(Joined && pos>=p ? pos-p : pos)*H+h;
+        uint4 val = pos<T ? reinterpret_cast<const uint4*>(base+row*128)[g] : make_uint4(0,0,0,0);
         reinterpret_cast<uint4*>(tile[r])[g^(r&7)]=val;
     }
     __syncthreads();
@@ -264,6 +271,7 @@ __device__ __forceinline__ void pack_v(
 }
 
 
+#ifndef SAGE3_LENGTH_PACK
 #define QK(name, center, order, mode, blocks) \
 extern "C" __global__ void __launch_bounds__(128,blocks) name( \
     const BF* x, const float* mean, const float* signs, const uint4* spread, uint8_t* out, \
@@ -299,4 +307,5 @@ QK(keyMixed6, true, Mixed, 6, 5)
 V(valueMixed6, Mixed, 6)
 QK(keyLong5, true, Mixed, 5, 4)
 V(valueDirect8, Direct, 8)
+#endif
 }

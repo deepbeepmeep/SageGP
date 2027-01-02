@@ -25,6 +25,15 @@ PRECISIONS = ("precise", "adaptive", "fast")
 
 def _sm120_mode(q, k, v, tensor_layout, is_causal, sm_scale, return_lse, mode, conditioning=None):
     """The SM120 kernel that serves this call in this mode ("precise", "adaptive" or "fast"), else None."""
+    if (_dense is not None and mode == "fast" and conditioning is None and tensor_layout in ("HND", "NHD")
+            and not is_causal and not return_lse and q.ndim == k.ndim == v.ndim == 4 and q.size(3) in (128, 256)
+            and sm_scale in (None, q.size(3)**-0.5) and (q.shape != k.shape or q.size(3) == 256)
+            and q.is_cuda and torch.cuda.get_device_capability(q.device)[0] in (8, 9, 12)):
+        from .sm120.calibrated import direct_kernel
+        args = (q, k, v) if tensor_layout == "NHD" else (q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2))
+        kernel = direct_kernel(*args)
+        if kernel is not None:
+            return kernel
     if (_dense is None or is_causal or return_lse or tensor_layout not in ("HND", "NHD") or q.ndim != 4
             or not (q.shape == k.shape == v.shape) or not (q.dtype == k.dtype == v.dtype == torch.bfloat16)
             or not (q.device == k.device == v.device) or not _supported(q.device, q.dtype)):
@@ -51,10 +60,15 @@ def _sm120_mode(q, k, v, tensor_layout, is_causal, sm_scale, return_lse, mode, c
 
 
 def _sm120_attention(q, k, v, tensor_layout, kernel, conditioning=None):
-    if kernel == "dense_fp4" and tensor_layout == "HND":
+    if kernel in ("dense_fp4", "balanced", "ranked", "wide_owned") and tensor_layout == "HND":
         # A view of NHD storage can use the native path without materializing any projections.
         return _sm120_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2),
                                 "NHD", kernel, conditioning).transpose(1, 2)
+    if kernel == "wide_owned":
+        return _wide.attention_owned([q, k, v], recycle_q=False, packed_output=True)
+    if kernel in ("ranked", "balanced"):
+        from .sm120 import calibrated
+        return calibrated.ranked(q, k, v) if kernel == "ranked" else calibrated.balanced(q, k, v)
     if kernel == "dense_fp4" and q.size(0) == 1:
         return _fast._run_dense_fp4(q, k, v, None, conditioning)
     nhd = (lambda x: x) if tensor_layout == "NHD" else (lambda x: x.transpose(1, 2))
@@ -126,7 +140,7 @@ def sageattn3_blackwell(q, k, v, attn_mask=None, is_causal=False, per_block_mean
 
 def kernel_for(q, k, v, tensor_layout="HND", is_causal=False, sm_scale=None, return_lse=False, precision="precise", *,
                valid_lengths=None, padding_mode=None, conditioning=None):
-    """Report the SM120 kernel, padding_fp8, padding_triton or sageattention for this call."""
+    """Report the selected kernel, including balanced, ranked and wide_owned layouts."""
     if valid_lengths is not None or padding_mode is not None:
         from . import padding
         return padding.kernel_for(q, k, v, tensor_layout, valid_lengths, padding_mode, is_causal, sm_scale, return_lse)

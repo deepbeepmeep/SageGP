@@ -2,8 +2,10 @@
 // Copyright 2026 DeepBeepMeep. Changes include dense traversal, packing, calibration and conditioning correction.
 #if WIDE
 template<bool CheckTail>
+#elif defined(SAGE3_ROWS)
+template<bool CheckTail, bool SkipSink=false, bool Partial=false>
 #else
-template<bool CheckTail,bool Mass=false>
+template<bool CheckTail,bool Mass=false, bool Partial=false>
 #endif
 __device__ __forceinline__ void consume_k64_dense(
 #if WIDE
@@ -12,12 +14,53 @@ __device__ __forceinline__ void consume_k64_dense(
     const uint8_t *smem_k, const uint8_t *smem_v, const RowTile &q, Output &sum,
 #endif
     uint32_t smooth_packed, int tail_valid, int lane, const DenseArgs &args) {
+#if defined(SAGE3_LAYOUT) && !defined(SAGE3_REPEAT)
+    // All lanes own the same 16-row stripe. The producer's handshake
+    // stays in the caller, including for completely masked-out stripes.
+    const int first = args.row_base + args.alignment;
+    const int key0 = int(smooth_packed);
+    if ((args.left >= 0 && key0 + 63 - first < -args.left) ||
+        (args.right >= 0 && key0 - (first + 15) > args.right)) return;
+#endif
     float d[8][4] = {};
 #if WIDE
     scores64(d, q[0], smem_k, lane);
     scores64(d, q[1], smem_k + 2 * BLOCK_BYTES, lane);
 #else
     scores64(d, q, smem_k, lane);
+#endif
+#if defined(SAGE3_LAYOUT) && !defined(SAGE3_REPEAT)
+    // Score fragments use a permuted key index and two rows per lane.
+    // The mask is indexed in the original sequence coordinates.
+    if (args.mask_kind || args.left>=0 || args.right>=0) {
+        bool any = false;
+#pragma unroll
+        for (int i=0; i<8; ++i) {
+            int k = smooth_packed + permute(i*8 + (lane&3)*2);
+#pragma unroll
+            for (int j=0; j<4; ++j) {
+                int row = args.row_base + (lane>>2) + (j/2)*8;
+                int col = k+(j&1);
+                int delta = col - (args.alignment + row);
+                bool keep = row<args.tq && col<args.tk &&
+                    (args.left<0 || delta>=-args.left) && (args.right<0 || delta<=args.right);
+                if (keep && args.mask_kind) {
+                    auto index = blockIdx.y*args.head_stride + row*args.row_stride + col*args.key_stride;
+                    if (args.mask_kind==1)
+                        keep = static_cast<const uint8_t*>(args.mask)[index];
+                    else {
+                        float b = read_bias(args,index) - args.peak[size_t(blockIdx.y)*args.tq+row];
+                        keep = isfinite(b);
+                        d[i][j] += b * (1.4426950408889634f/SL2);
+                    }
+                }
+                if (!keep) d[i][j] = -INFINITY;
+                any |= keep;
+            }
+        }
+        // Every participating warp still signals the producer.
+        if (!__any_sync(ACTIVE,any)) return;
+    }
 #endif
     if constexpr (CheckTail) {
         if (tail_valid < 64) {
@@ -88,7 +131,50 @@ __device__ __forceinline__ void consume_k64_dense(
     unsigned a = scales4(units[0], units[1], units[2], units[3]);
     unsigned b = __shfl_xor_sync(ACTIVE, a, 2);
     p.sf = __byte_perm(a, b, (lane & 1) ? 0x7351 : 0x6240);
-#if WIDE
+#ifdef SAGE3_ROWS
+    if constexpr (Partial) {
+        // One original term from each range of eight. Each local maximum
+        // is an actual score. The same FMA, exponential and power-of-two
+        // rebase are used as in the full sum. Dropping nonnegative terms
+        // while preserving their order can only decrease each FP32 lane.
+        float a0 = sum.l[1], a1 = sum.l[3];
+#pragma unroll
+        for (int i=0; i<2; ++i) {
+            a0 += fast_exp2(fmaf(m_raw[i][0], SL2, off0));
+            a1 += fast_exp2(fmaf(m_raw[i][1], SL2, off1));
+        }
+        accumulate(sum, p, smem_v, lane);
+        sum.l[1] = a0;
+        sum.l[3] = a1;
+        return;
+    }
+#ifdef SAGE3_REPEAT
+    int copies = int(smooth_packed) == args.tk-64 ? args.selective : 1;
+#pragma unroll 1
+    do {
+#endif
+    if constexpr (SkipSink) {
+        accumulate(sum, p, smem_v, lane);
+#ifdef SAGE3_REPEAT
+        continue;
+#endif
+        return;
+    }
+    // Keep an independent FP32 softmax mass in the two redundant
+    // accumulator lanes. rebase() applies the same exponent to both.
+    float a0 = sum.l[1], a1 = sum.l[3];
+#pragma unroll
+    for (int i=0; i<8; ++i) {
+        a0 += fast_exp2(fmaf(d[i][0], SL2, off0)) + fast_exp2(fmaf(d[i][1], SL2, off0));
+        a1 += fast_exp2(fmaf(d[i][2], SL2, off1)) + fast_exp2(fmaf(d[i][3], SL2, off1));
+    }
+    accumulate(sum, p, smem_v, lane);
+    sum.l[1] = a0;
+    sum.l[3] = a1;
+#ifdef SAGE3_REPEAT
+    } while (--copies);
+#endif
+#elif WIDE
     accumulate(sum, p, smem_v, lane);
     accumulate(other, p, smem_v + 2*BLOCK_BYTES, lane);
 #else

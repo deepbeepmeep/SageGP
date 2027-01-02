@@ -23,7 +23,11 @@ __device__ __forceinline__ void full4_dense_core(DenseArgs args) {
     extern __shared__ __align__(128) uint8_t workspace[];
     auto &s = *reinterpret_cast<WsDenseScratch<CWARPS, STAGES>*>(workspace);
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int qm = blockIdx.x, h = blockIdx.y;
+    const int qm = blockIdx.x
+#ifdef SAGE3_WAVE
+        + args.padded
+#endif
+        , h = blockIdx.y;
 
 
     // Read the original 64 V rows once per CTA. Store rows in the K score
@@ -43,13 +47,22 @@ __device__ __forceinline__ void full4_dense_core(DenseArgs args) {
     }
     if (threadIdx.x < 64) {
         size_t row=(size_t(qm)*CWARPS*16*args.h+h);
+#ifdef SAGE3_PREFIX_SCORES
+        s.bias[threadIdx.x]=reinterpret_cast<const __nv_bfloat162*>(args.anchor)[h*64+threadIdx.x];
+#else
         s.bias[threadIdx.x]=reinterpret_cast<__nv_bfloat162*>(args.out)[row*64+threadIdx.x];
+#endif
     }
     if (threadIdx.x == 0) {
 #pragma unroll
         for (int i = 0; i < STAGES; i++) {
             mbar_init(&s.mbar_full[i], 1);
+#ifdef SAGE3_DIRECT
+            // Only consumers with live queries arrive at each empty barrier.
+            mbar_init(&s.mbar_empty[i], min(CWARPS, (args.tq+15)/16-qm*CWARPS));
+#else
             mbar_init(&s.mbar_empty[i], CWARPS);
+#endif
         }
     }
     __syncthreads();
@@ -92,6 +105,9 @@ __device__ __forceinline__ void full4_dense_core(DenseArgs args) {
 
     asm volatile("setmaxnreg.inc.sync.aligned.u32 %0;" :: "n"(CREGS));
     const int w_glob = qm * CWARPS + warp;
+#ifdef SAGE3_DIRECT
+    if (w_glob * 16 >= args.tq) return;
+#endif
     const bool valid_w = (w_glob * 16) < args.tq;
     RowTile q = valid_w ? load_rows(args.q + (size_t(h) * (args.nq * 8) + w_glob) * Q16_BYTES, lane) : RowTile{};
     Output sum = {};
@@ -110,7 +126,11 @@ __device__ __forceinline__ void full4_dense_core(DenseArgs args) {
         scores64(dots[1],q,pb.k+BLOCK_BYTES,lane);
 #else
         float d[8][4]={};
+#ifdef SAGE3_PREFIX_SCORES
+        read_prefix(d, args, w_glob, h, lane);
+#else
         scores64(d,q,pb.k,lane);
+#endif
         float mass[2]={};
 #endif
 #pragma unroll

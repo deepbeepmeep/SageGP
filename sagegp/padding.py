@@ -176,7 +176,7 @@ def fp8(out, q_pair, k_pair, v_pair, lengths, mode, *, logical_keys=None):
 def _blocks(Q, K, V, QS, KS, Out, Lengths, rows, keys, heads, groups,
             qb, qt, qh, kb, kt, kh, vb, vt, vh, ob, ot, oh,
             D: tl.constexpr, M: tl.constexpr, Q_BLOCK: tl.constexpr, REPEAT: tl.constexpr,
-            VARLEN: tl.constexpr, V_BITS: tl.constexpr, OUT_BITS: tl.constexpr, CAP: tl.constexpr):
+            VARLEN: tl.constexpr, V_BITS: tl.constexpr, OUT_BITS: tl.constexpr, CAP: tl.constexpr, FUSE_Q: tl.constexpr = False):
     # The query programs and their scale blocks do not depend on lengths.
     first = tl.program_id(0) * M
     h = tl.program_id(1)
@@ -195,7 +195,14 @@ def _blocks(Q, K, V, QS, KS, Out, Lengths, rows, keys, heads, groups,
     q = tl.load(Q + b * qb + h * qh + r[:, None] * qt + c[None, :], r[:, None] < rows, 0)
     qblocks = tl.cdiv(rows, Q_BLOCK)
     kblocks = tl.cdiv(keys, 64)
-    if VARLEN:
+    if FUSE_Q:
+        # Preserve Sage2 per-block rounding. The complete Q scale block
+        # belongs to this CTA and is never read back from global memory.
+        x = q.to(tl.float32) * (1.44269504 * (D ** -0.5))
+        qs = tl.max(tl.abs(x)) / 127.
+        scaled = x / tl.where(qs > 0., qs, 1.)
+        q = (scaled + 0.5 * tl.where(scaled >= 0., 1., -1.)).to(tl.int8)
+    elif VARLEN:
         qs = tl.load(QS + (b * qblocks + first // Q_BLOCK) * heads + h)
     else:
         qs = tl.load(QS + (b * heads + h) * qblocks + first // Q_BLOCK)
@@ -297,7 +304,7 @@ def per_block(out, q_pair, k_pair, v, lengths, mode, q_block=128, *, logical_key
     return _per_block(out, q_pair, k_pair, v, lengths, mode, q_block, logical_keys)
 
 
-def _per_block(out, q_pair, k_pair, v, lengths, mode, q_block, logical_keys):
+def _per_block(out, q_pair, k_pair, v, lengths, mode, q_block, logical_keys, fuse_q=False):
     b, rows, heads, dim = out.shape
     _, stored, kv_heads, _ = v.shape
     keys = stored if logical_keys is None else logical_keys
@@ -315,9 +322,9 @@ def _per_block(out, q_pair, k_pair, v, lengths, mode, q_block, logical_keys):
             and q.shape == out.shape and k.shape == (b, stored + int(bool(cap)), kv_heads, dim)
             and v.shape == (b, stored, kv_heads, dim)
             and min(rows, keys, heads, kv_heads, b) > 0 and not heads % kv_heads and dim in (64, 128)
-            and q.dtype == k.dtype == torch.int8 and q_block in (64, 128)
+            and q.dtype == (out.dtype if fuse_q else torch.int8) and k.dtype == torch.int8 and q_block in (64, 128)
             and all(a.device == out.device and a.stride(-1) == 1 for a in (q, k, v))
-            and out.stride(-1) == 1 and qs.numel() == b*heads*triton.cdiv(rows, q_block)
+            and out.stride(-1) == 1 and (fuse_q or qs.numel() == b*heads*triton.cdiv(rows, q_block))
             and ks.numel() == b*kv_heads*triton.cdiv(keys, 64)
             and all(a.is_contiguous() and a.device == out.device and a.dtype == torch.float32 for a in (qs, ks))):
         raise ValueError("Unsupported packed Sage block layout")
@@ -330,7 +337,7 @@ def _per_block(out, q_pair, k_pair, v, lengths, mode, q_block, logical_keys):
         _blocks[(triton.cdiv(rows, m), heads, b)](
             q, k, v.view(torch.int16) if v_bits else v, qs, ks, out.view(torch.int16) if out_bits else out,
             lengths, rows, keys, heads, heads // kv_heads, *q.stride()[:3], *k.stride()[:3], *v.stride()[:3], *out.stride()[:3],
-            dim, m, q_block, mode == "repeated", varlen, v_bits, out_bits, cap, num_warps=warps, num_stages=1 if turing else 2)
+            dim, m, q_block, mode == "repeated", varlen, v_bits, out_bits, cap, fuse_q, num_warps=warps, num_stages=1 if turing else 2)
     torch.autograd.graph.increment_version(out)
     return out
 
@@ -414,3 +421,90 @@ def attention(q, k, v, layout, lengths, mode, kernel):
             qi, qs, ki, ks = per_block_int8(q, k, k.mean(1, keepdim=True), tensor_layout="NHD")
             per_block(out, (qi, qs), (ki, ks), v, lengths, mode)
     return out.transpose(1, 2) if layout == "HND" else out
+
+
+@lru_cache(None)
+def _fused_cuda(device, per_thread):
+    with torch.cuda.device(device):
+        if per_thread:
+            path = Path(__file__).parent / "sm89/cubins/repeated_thread.fatbin"
+            if not path.is_file():
+                return None
+            return torch.cuda._utils._cuda_load_module(path.read_bytes(), ["repeated_fused"])["repeated_fused"]
+        from .sm120.common import optional_image
+        image = optional_image(device, "repeated_fused")
+        return image.repeated_fused if image is not None else None
+
+
+def fused_block(out, q, k_pair, v, lengths, mode, q_block=128):
+    """SM80+ per-block packing with the original INT8 scales and FP16 P.V."""
+    validate(lengths, mode, q.size(0), q.device)
+    if q.ndim != 4 or torch.is_grad_enabled() or not q.is_contiguous() or not out.is_contiguous():
+        raise ValueError("Expected contiguous NHD inference input")
+    return _per_block(out, (q, k_pair[1]), k_pair, v, lengths, mode, q_block, None, fuse_q=True)
+
+
+def repeated_fused(out, q, k_pair, v_pair, lengths, *, per_thread=False):
+    """Repeated K/V suffix with query packing inside the attention kernel."""
+    k, ks = k_pair
+    v, vs, mean = v_pair
+    _, rows, h, _ = q.shape
+    keys = k.size(1)
+    device = q.device
+    if (
+        device.type != "cuda"
+        or not 1 <= h <= 65535
+        or not rows
+        or rows * h * 128 >= 2**31
+        or keys * h * 128 >= 2**31
+        or not 0 < keys <= 4096
+        or keys % 64
+        or mean is not None
+        or torch.is_grad_enabled()
+    ):
+        raise ValueError("Invalid repeated attention input")
+    for x, dt, shape in (
+        (q, torch.bfloat16, (1, rows, h, 128)),
+        (k, torch.int8, (1, keys, h, 128)),
+        (v, torch.float8_e4m3fn, (1, 128, h, keys)),
+        (out, torch.bfloat16, q.shape),
+        (ks, torch.float32, (1, h, keys // 64 * (4 if per_thread else 1))),
+        (vs, torch.float32, (1, h, 128)),
+        (lengths, torch.int32, (1,)),
+    ):
+        if x.shape != shape or x.device != device or x.dtype != dt or not x.is_contiguous():
+            raise ValueError(f"Expected contiguous {dt} {shape} on {device}")
+    if any(x.data_ptr() % 16 for x in (q, k, v, out)):
+        raise ValueError("Unaligned tensor")
+    op = _fused_cuda(device, per_thread)
+    if op is None:
+        raise RuntimeError("Missing repeated_fused image")
+    with torch.cuda.device(device):
+        op(
+            ((rows + 127) // 128, h, 1),
+            (32, 4, 1),
+            [q, k, v, out, ks, vs, lengths, rows, keys, h],
+            shared_mem=32768,
+            stream=torch.cuda.current_stream(),
+        )
+        torch.autograd.graph.increment_version(out)
+    return out
+
+
+def fused_layout(q,k,mode,granularity):
+    """Select a packing contract before quantizing Q. Lengths stay on the GPU."""
+    from .routes import winner
+    if (q.dtype != torch.bfloat16 or not q.is_cuda or torch.is_grad_enabled() or
+        torch.compiler.is_compiling() or not q.is_contiguous() or not k.is_contiguous()
+        or q.data_ptr()%16 or k.data_ptr()%16):
+        return False
+    cc = torch.cuda.get_device_capability(q.device)
+    if not winner(q.device,"fused_padding",q.size(1),k.size(1),q.size(2),k.size(2),q.size(3),mode,granularity):
+        return False
+    if granularity=="per_block":
+        return cc[0] >= 8
+    if q.size(0)!=1 or not hasattr(torch.cuda._utils,"_cuda_load_module"):
+        return False
+    if granularity=="per_thread" and cc!=(8,9) or granularity=="per_warp" and cc not in ((12,0),(12,1)):
+        return False
+    return _fused_cuda(q.device,granularity=="per_thread") is not None

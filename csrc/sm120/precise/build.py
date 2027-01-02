@@ -13,9 +13,10 @@ and its log2-sum-exp at its own index (split_query.cu), merged by sagegp.sm120.d
 
 --lse builds precise_lse_sm120a.cubin: the same kernel over all the keys, also writing each query row's log2-sum-exp (lse_query.cu), for
 attentions split by keys and merged by their log-sum-exps (a cached prefix attended apart from the new keys).
+--grouped builds the buffered NHD GQA variants with optional device lengths and LSE.
 --arch sm_121a builds the images of compute capability 12.1 (named *_sm121a.cubin).
 
-python build.py [/path/to/SageAttention] [--split | --lse] [--arch sm_120a | sm_121a] [--nvcc /path/to/nvcc] [--ccbin /path/to/compiler]
+python build.py [/path/to/SageAttention] [--split | --lse | --padding | --grouped | --centered] [--arch sm_120a | sm_121a | sm_89] [--nvcc /path/to/nvcc] [--ccbin /path/to/compiler]
 """
 import argparse
 import runpy
@@ -131,10 +132,18 @@ def main():
     variant = parser.add_mutually_exclusive_group()
     variant.add_argument("--split", action="store_true")
     variant.add_argument("--padding", action="store_true")
+    variant.add_argument("--grouped", action="store_true")
+    variant.add_argument("--centered", action="store_true")
     variant.add_argument("--lse", action="store_true")
-    parser.add_argument("--arch", default="sm_120a", choices=["sm_120a", "sm_121a"])
+    parser.add_argument("--arch", default="sm_120a", choices=["sm_120a", "sm_121a", "sm_89"])
     args = parser.parse_args()
     source, name = ("split_query.cu", "precise_split") if args.split else ("lse_query.cu", "precise_lse") if args.lse else ("strided_query.cu", "precise")
+    if args.arch == "sm_89" and not args.grouped:
+        parser.error("sm_89 applies to the per-thread grouped entry")
+    if args.grouped:
+        source, name = "grouped.cu", "precise_grouped"
+    if args.centered:
+        source, name = "centered.cu", "centered"
     if args.padding:
         source, name = "padding.cu", "precise_padding"
     image = f"{name}_{args.arch.replace('_', '')}.cubin"
@@ -143,18 +152,42 @@ def main():
         BASE["write_headers"](work, args.sage_source)
         kernel = work / SM89
         scheduled = schedule(kernel.read_text(encoding="utf-8"))
-        kernel.write_text(split_keys(scheduled) if args.split or args.padding else scheduled, encoding="utf-8")
+        if args.centered:
+            # Preserve the FP8 range of the original softmax. Skip a rebase
+            # only when every participating row already has the required peak.
+            softmax = work / "qattn/online_softmax.cuh"
+            text = replace_once(softmax.read_text(encoding="utf-8"), "peak + 2.f", "peak")
+            text = replace_once(text, "-3.4e38f", "-5000000.f")
+            softmax.write_text(text, encoding="utf-8")
+        if args.grouped:
+            # Follow the buffered Sage2 update even when the peak rises by less than two.
+            if "dense_update<" not in scheduled:
+                raise RuntimeError("Unexpected Sage2 softmax header")
+            scheduled = scheduled.replace("dense_update<", "update_mdo<")
+        kernel.write_text(split_keys(scheduled) if args.split or args.padding or args.grouped else scheduled, encoding="utf-8")
         for name in ("pv_stages.cuh", "xt_helpers.cuh", "int_qk.cuh", "i8_loop.cuh"):
             shutil.copyfile(HERE / name, work / "qattn" / name)
-        entry_source = (HERE / source) if args.split or args.lse or args.padding else (HERE.parent / source)
+        entry_source = (HERE / source) if args.split or args.lse or args.padding or args.grouped or args.centered else (HERE.parent / source)
         code = entry_source.read_text(encoding="utf-8")
-        code = code.replace('extern "C"', STAGGER + 'extern "C"') if args.padding else entry(code)
+        if args.arch == "sm_89":
+            # Use Ada per-thread scales. The SM120 issue stagger does not apply.
+            code = "#define WGP_ENTER\n#define WGP_EXIT\n" + code.replace("kPerWarp", "kPerThread")
+        elif args.grouped or args.centered:
+            code = STAGGER + code
+        elif args.padding:
+            code = code.replace('extern "C"', STAGGER + 'extern "C"')
+        else:
+            code = entry(code)
         (work / source).write_text(code, encoding="utf-8")
         command = [args.nvcc, "--cubin", f"-arch={args.arch}", "-O3", "--use_fast_math", "-std=c++17"]
+        dst = BASE["CUBINS"] / image
+        if args.arch == "sm_89":
+            dst = HERE.parents[2] / "sagegp/sm89/cubins/precise_thread.fatbin"
+            command[1:3] = ["--fatbin", "-gencode=arch=compute_89,code=sm_89", "-gencode=arch=compute_120,code=sm_120"]
         if args.ccbin:
             command += ["-ccbin", args.ccbin]
         subprocess.run([*command, str(work / source), "-o", str(work / image)], cwd=work, check=True)
-        shutil.copyfile(work / image, BASE["CUBINS"] / image)
+        shutil.copyfile(work / image, dst)
 
 
 if __name__ == "__main__":

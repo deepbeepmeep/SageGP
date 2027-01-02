@@ -18,7 +18,11 @@ __device__ __forceinline__ void full4_dense_core(DenseArgs args) {
     extern __shared__ __align__(128) uint8_t workspace[];
     auto &s = *reinterpret_cast<WsDenseScratch<CWARPS, STAGES>*>(workspace);
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int qm = blockIdx.x, h = blockIdx.y * 2;
+    const int qm = blockIdx.x
+#ifdef SAGE3_WAVE
+        + args.padded
+#endif
+        , h = blockIdx.y * 2;
 
     auto first=reinterpret_cast<uint4 (*)[16]>(&s.pair[1]);
 
@@ -31,7 +35,11 @@ __device__ __forceinline__ void full4_dense_core(DenseArgs args) {
     }
     if (threadIdx.x < 128) {
         size_t row=(size_t(qm)*CWARPS*16*args.h+h);
+#ifdef SAGE3_DIRECT
+        s.bias[threadIdx.x]=reinterpret_cast<const __nv_bfloat162*>(args.anchor)[h*64+threadIdx.x];
+#else
         s.bias[threadIdx.x]=reinterpret_cast<__nv_bfloat162*>(args.out)[row*64+threadIdx.x];
+#endif
     }
     if (threadIdx.x == 0) {
 #pragma unroll
@@ -102,8 +110,12 @@ __device__ __forceinline__ void full4_dense_core(DenseArgs args) {
     {
         const auto &pb=s.pair[c_slot];
         float d[8][4]={};
+#ifdef SAGE3_PREFIX_SCORES
+        read_prefix(d, args, w_glob, h, lane);
+#else
         scores64(d,q[0],pb.k,lane);
         scores64(d,q[1],pb.k+2*BLOCK_BYTES,lane);
+#endif
         float mass[2]={};
 #pragma unroll
         for(int r=0;r<2;r++){

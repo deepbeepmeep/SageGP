@@ -50,7 +50,7 @@ def _group(q, k, storage, pitch):
     torch.autograd.graph.increment_version(storage)
 
 
-def _pack(native, q, k, layout, prefix, order, mode, params, signs, rotation, stream):
+def _pack(native, q, k, layout, prefix, order, mode, params, signs, rotation, stream, *, return_mean=False):
     _, n, h, _ = q.shape
     nq = (n+127)//128*8
     nk = (n+63)//64
@@ -64,7 +64,11 @@ def _pack(native, q, k, layout, prefix, order, mode, params, signs, rotation, st
         v = torch.empty((h,nk,4608), device=q.device, dtype=torch.uint8)
         x = None
         y = torch.empty_like(v) if order == "Mixed" else None
-    sq, sk, mean, qs, ks = prepare.moments(q, k, prefix, v, signs, rotation,
+    # Wide heads use 1280 calibration rows even at 8193 tokens, where
+    # their ordinary V allocation is slightly smaller than both samples.
+    need = h*params["count"]*512
+    samples = v if v.numel() >= need else v.new_empty(need)
+    sq, sk, mean, qs, ks = prepare.moments(q, k, prefix, samples, signs, rotation,
                                            workspace=y if params["gram"] else None, **params)
     if x is None:
         x = torch.empty((h,nq,1152), device=q.device, dtype=torch.uint8)
@@ -86,7 +90,7 @@ def _pack(native, q, k, layout, prefix, order, mode, params, signs, rotation, st
         y = torch.empty_like(v)
     key_order = "Long" if n >= 24576 and order == "Mixed" else order
     native.pack(k, mean, ks, sk, y, mode, key_order, x.data_ptr(), stream)
-    return x, y, v
+    return (x, y, v, mean) if return_mean else (x, y, v)
 
 
 def _joint(out, q4, pad):
@@ -107,7 +111,7 @@ def _joint(out, q4, pad):
     return name, n >= 16384
 
 
-def run(native, query, key, value, out, layout, conditioning, signs, rotation):
+def run(native, query, key, value, out, layout, conditioning, signs, rotation, *, tail_tiles=0):
     _, n, heads, width = query.shape
     wide = width == 256
     h = heads * (2 if wide else 1)
@@ -137,7 +141,7 @@ def run(native, query, key, value, out, layout, conditioning, signs, rotation):
     if layout == "joint":
         name, split = _joint(dst, q4, pad)
     else:
-        stride = 128 if wide else 192
+        stride = 64 if tail_tiles else (128 if wide else 192)
         dst[0,stride::stride].copy_(dst[0,0])
         if wide:
             name = "wide" if pad >= 16 else "wide_tail"
@@ -150,7 +154,11 @@ def run(native, query, key, value, out, layout, conditioning, signs, rotation):
         prepare.local(q, k, v, dst, 3, (64,64,4,3))
     elif name == "visual_tail":
         # With <16 spare Q rows each 192-row tile has a second output row.
-        dst[0,193::192,:,120:].copy_(dst[0,1,:,120:])
+        dst[0,1+stride::stride,:,120:].copy_(dst[0,1,:,120:])
     ratio = 3. if layout == "joint" else .275 if wide else .272
-    native.attention(name, q4, k4, v4, v, dst, ratio, stream, split)
+    if tail_tiles:
+        from .layouts import dense_wave
+        dense_wave(native, name, q4, k4, v4, v, dst, anchor, ratio, stream, split, tail_tiles)
+    else:
+        native.attention(name, q4, k4, v4, v, dst, ratio, stream, split)
     return out
